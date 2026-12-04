@@ -1798,6 +1798,127 @@
           {{ nas_zfs_arc_conf.content | b64decode }}
         success_msg: "nas_storage_zfs_arc_max_bytes reaches zfs_arc_cap's modprobe.d render"
 
+# An exports change reloads the export table and restarts nothing. include_role
+# brings the role's own handlers into the play beside these listeners; it re-runs
+# the base dependency too, which converge already left idempotent.
+- name: Verify an exports change notifies only the exportfs handler
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    nas_storage_verify_notified: []
+    # Every handler but the exportfs one; the first assert holds this list to handlers/main.yml.
+    nas_storage_verify_other_handlers:
+      - Reload systemd
+      - Restart nfs-server for ordering
+      - Restart smbd
+      - Restart smartd
+  # A notify reaches a role handler by its bare or role-qualified name, but a
+  # play handler only by an exact listen topic, so each form is listed; the
+  # second list follows nas_storage_verify_other_handlers.
+  handlers:
+    - name: Record that the exportfs handler was notified
+      ansible.builtin.set_fact:
+        nas_storage_verify_notified: "{{ nas_storage_verify_notified + ['Reload NFS exports'] }}"
+      listen:
+        - Reload NFS exports
+        - "nas_storage : Reload NFS exports"
+        - "weisssrv.infra.nas_storage : Reload NFS exports"
+
+    - name: Record that another nas_storage handler was notified
+      ansible.builtin.set_fact:
+        nas_storage_verify_notified: "{{ nas_storage_verify_notified + ['another handler'] }}"
+      listen:
+        - Reload systemd
+        - "nas_storage : Reload systemd"
+        - "weisssrv.infra.nas_storage : Reload systemd"
+        - Restart nfs-server for ordering
+        - "nas_storage : Restart nfs-server for ordering"
+        - "weisssrv.infra.nas_storage : Restart nfs-server for ordering"
+        - Restart smbd
+        - "nas_storage : Restart smbd"
+        - "weisssrv.infra.nas_storage : Restart smbd"
+        - Restart smartd
+        - "nas_storage : Restart smartd"
+        - "weisssrv.infra.nas_storage : Restart smartd"
+  tasks:
+    - name: Read the role's handlers
+      ansible.builtin.set_fact:
+        nas_storage_verify_handlers: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../handlers/main.yml') | from_yaml }}"
+
+    - name: Assert the exports handler runs exportfs -ra and every other handler is listened for
+      ansible.builtin.assert:
+        that:
+          - nas_storage_verify_handlers | selectattr('listen', 'defined') | list | length == 0
+          - >-
+            (nas_storage_verify_handlers | map(attribute='name') | sort)
+            == ((nas_storage_verify_other_handlers + ['Reload NFS exports']) | sort)
+          - >-
+            (nas_storage_verify_handlers | selectattr('name', 'equalto', 'Reload NFS exports')
+             | first)['ansible.builtin.command'] == 'exportfs -ra'
+        fail_msg: >-
+          handlers/main.yml no longer matches this play's listeners, or "Reload
+          NFS exports" no longer runs exactly `exportfs -ra`:
+          {{ nas_storage_verify_handlers | map(attribute='name') | list }}
+        success_msg: "Reload NFS exports runs exportfs -ra, and every other handler is listened for"
+
+    - name: List the running services before the exports change  # noqa command-instead-of-module
+      ansible.builtin.command: systemctl list-units --type=service --state=running --no-legend --plain
+      register: nas_storage_verify_running
+      changed_when: false
+
+    - name: Keep the running service names
+      ansible.builtin.set_fact:
+        nas_storage_verify_units: "{{ nas_storage_verify_running.stdout_lines | map('split') | map('first') | list }}"
+
+    - name: Read each running service's invocation before the exports change  # noqa command-instead-of-module
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=InvocationID, --value, "{{ item }}"]
+      loop: "{{ nas_storage_verify_units }}"
+      register: nas_storage_verify_invocations_before
+      changed_when: false
+
+    - name: Add a line the exports template does not render
+      ansible.builtin.lineinfile:
+        path: /etc/exports
+        line: "# stale line the exports template must remove"
+
+    - name: Re-run the role's NFS tasks over the changed exports file
+      ansible.builtin.include_role:
+        name: weisssrv.infra.nas_storage
+        tasks_from: nfs.yml
+
+    - name: Run the handlers the exports change notified
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read each running service's invocation after the exports change  # noqa command-instead-of-module
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=InvocationID, --value, "{{ item }}"]
+      loop: "{{ nas_storage_verify_units }}"
+      register: nas_storage_verify_invocations_after
+      changed_when: false
+
+    - name: Read the exports file the role rewrote
+      ansible.builtin.slurp:
+        src: /etc/exports
+      register: nas_storage_verify_exports
+
+    - name: Assert the exports change notified only the exportfs handler and restarted no service
+      ansible.builtin.assert:
+        that:
+          - nas_storage_verify_notified == ['Reload NFS exports']
+          - "'stale line' not in (nas_storage_verify_exports.content | b64decode)"
+          - >-
+            (nas_storage_verify_invocations_after.results | map(attribute='stdout') | list)
+            == (nas_storage_verify_invocations_before.results | map(attribute='stdout') | list)
+        fail_msg: >-
+          Notified: {{ nas_storage_verify_notified }}. Running services restarted or
+          stopped: {% for unit, before, after in nas_storage_verify_units
+          | zip(nas_storage_verify_invocations_before.results | map(attribute='stdout'),
+                nas_storage_verify_invocations_after.results | map(attribute='stdout'))
+          if before != after %}{{ unit }} {% endfor %}
+        success_msg: "an exports change notified only Reload NFS exports and restarted no running service"
+
 # The de-provisioning tasks are included directly, so the role's defaults are
 # loaded here for the managed marker they carry, and its handler is mirrored:
 # include_tasks (unlike include_role) brings neither into a play.

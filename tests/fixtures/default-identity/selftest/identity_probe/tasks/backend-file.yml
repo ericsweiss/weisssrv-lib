@@ -1,0 +1,12 @@
+---
+- name: Copy the probe file
+  ansible.builtin.copy:
+    src: probe.txt
+    dest: /etc/identity-probe.txt
+    mode: "0644"
+
+- name: Render the other probe file
+  ansible.builtin.template:
+    src: other.conf.j2
+    dest: /etc/identity-probe-other.conf
+    mode: "0644"

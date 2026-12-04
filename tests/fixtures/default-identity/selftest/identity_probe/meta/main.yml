@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: identity_probe
+  namespace: weisssrv
+  author: weisssrv
+  description: Fixture role for the default-identity harness self-tests
+  license: MIT
+  min_ansible_version: "2.18"
+
+dependencies:
+  - role: weisssrv.infra.identity_probe_base
+    identity_probe_base_flag: false

@@ -1,0 +1,8 @@
+---
+# Unquoted on purpose: YAML 1.1 reads it as a boolean, and the template prints it.
+identity_probe_enabled: yes
+identity_probe_port: 8080
+identity_probe_greeting: hello
+# The scenario sets it false, so only the defaults render shows its branch.
+identity_probe_verbose: true
+identity_probe_backend: file

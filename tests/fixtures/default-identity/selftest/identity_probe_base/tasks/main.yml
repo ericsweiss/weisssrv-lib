@@ -1,0 +1,4 @@
+---
+- name: Report the dependency flag
+  ansible.builtin.debug:
+    msg: "flag {{ identity_probe_base_flag }}"

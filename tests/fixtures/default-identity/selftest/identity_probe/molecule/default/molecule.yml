@@ -1,0 +1,10 @@
+---
+platforms:
+  - name: identity-probe-host
+    image: debian:trixie
+provisioner:
+  inventory:
+    group_vars:
+      all:
+        identity_probe_name: from-the-inventory
+        identity_probe_verbose: false

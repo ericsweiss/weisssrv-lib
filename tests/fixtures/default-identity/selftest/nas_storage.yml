@@ -1,0 +1,18 @@
+---
+# The harness against the real collection: HEAD and the working tree agree in CI.
+# The inputs are synthetic; the role has no default for them.
+role: nas_storage
+base_ref: HEAD
+inputs:
+  nas_storage_exports:
+    - path: /export/data
+      clients:
+        - spec: 192.0.2.0/24
+          options: rw,sync,no_subtree_check
+  nas_storage_samba_shares:
+    - name: data
+      path: /srv/data
+templates:
+  - src: exports.j2
+  - src: nfs-server-zfs.conf.j2
+  - src: smb.conf.j2
