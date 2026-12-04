@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+enabled={{ identity_probe_enabled }}
+port={{ identity_probe_port }}
+name={{ identity_probe_name }}
+greeting={{ identity_probe_greeting }}
+host={{ ansible_facts['hostname'] }}
+{% if identity_probe_verbose %}
+verbose=on
+{% endif %}
+{% include 'probe-footer.j2' %}

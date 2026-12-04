@@ -1,0 +1,7 @@
+---
+- name: Render the probe file
+  ansible.builtin.template:
+    src: probe.conf.j2
+    dest: /etc/identity-probe.conf
+    mode: "0644"
+  notify: Apply the probe sysctl

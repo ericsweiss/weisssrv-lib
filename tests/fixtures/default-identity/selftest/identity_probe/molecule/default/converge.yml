@@ -1,0 +1,7 @@
+---
+- name: Converge
+  hosts: all
+  vars:
+    identity_probe_greeting: from-the-converge-play
+  roles:
+    - role: weisssrv.infra.identity_probe

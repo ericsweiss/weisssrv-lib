@@ -1,0 +1,12 @@
+---
+# The self-tests' row: tests/test_default_identity.py tags the fixture roles as
+# v0.0.1 in a throwaway repository and edits them from there.
+role: identity_probe
+base_ref: v0.0.1
+inputs:
+  identity_probe_name: from-the-row
+vars:
+  ansible_facts:
+    hostname: probe-host
+templates:
+  - src: probe.conf.j2

@@ -1,0 +1,10 @@
+---
+galaxy_info:
+  role_name: identity_probe_base
+  namespace: weisssrv
+  author: weisssrv
+  description: Fixture dependency of the identity_probe fixture role
+  license: MIT
+  min_ansible_version: "2.18"
+
+dependencies: []

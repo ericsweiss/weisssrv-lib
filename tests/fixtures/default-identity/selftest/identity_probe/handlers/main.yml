@@ -1,0 +1,7 @@
+---
+# A module from a collection the test job does not install, so the harness's
+# stub collections are exercised.
+- name: Apply the probe sysctl
+  ansible.posix.sysctl:
+    name: vm.swappiness
+    value: "10"

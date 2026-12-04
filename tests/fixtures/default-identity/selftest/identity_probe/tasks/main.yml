@@ -1,0 +1,15 @@
+---
+- name: Include the probe tasks
+  ansible.builtin.include_tasks: probe.yml
+  when: identity_probe_enabled | bool
+
+- name: Include the backend tasks
+  ansible.builtin.include_tasks: "backend-{{ identity_probe_backend }}.yml"
+
+# The suffix has no default: the base ref reads it through default().
+- name: Report the probe port
+  ansible.builtin.debug:
+    msg: "{{ identity_probe_unit }} {{ identity_probe_label }} {{ identity_probe_port }}{{ identity_probe_suffix | default('') }}"
+  vars:
+    identity_probe_label: port
+  tags: [probe]
