@@ -489,6 +489,11 @@ variable "wlans" {
 
     `wpa3 = true` is WPA2/WPA3 transition mode with PMF optional. `false` is
     plain WPA2 with PMF disabled — what ESP32/Kasa-class gear needs.
+    `wpa3_mode` refines `wpa3 = true`: "transition" keeps the WPA2 fallback,
+    "only" drops it and defaults PMF to "required", the only value it accepts.
+    `pmf_mode` ("disabled", "optional", "required") overrides the PMF default,
+    except that WPA3 never takes "disabled". Both unset (null) keep the mapping
+    above, so an existing entry plans unchanged.
 
     `allow_2ghz_high_perf = true` clears UniFi's "connect high-performance
     clients to 5 GHz only" (`no2ghz_oui`), i.e. it stops the AP steering capable
@@ -504,6 +509,9 @@ variable "wlans" {
     # Bumped together with the secret-store value to re-send the passphrase.
     passphrase_version = optional(number, 1)
     wpa3               = optional(bool, true)
+    # No defaults: null derives both from `wpa3` (main.tf).
+    wpa3_mode = optional(string)
+    pmf_mode  = optional(string)
     # Client isolation: guests can reach the gateway and the internet, not each
     # other.
     l2_isolation         = optional(bool, false)
@@ -542,6 +550,35 @@ variable "wlans" {
       if w.bands != null
     ])
     error_message = "wlans[*].bands, when set, must be a non-empty list drawn from \"2g\", \"5g\" and \"6g\". Omit it to leave the band set to the console — an empty list is not that, it is a WLAN on no band at all."
+  }
+
+  validation {
+    condition = alltrue([
+      for key, w in var.wlans : w.wpa3_mode == null || contains(["transition", "only"], w.wpa3_mode)
+    ])
+    error_message = "wlans[*].wpa3_mode, when set, must be \"transition\" or \"only\"."
+  }
+
+  validation {
+    condition = alltrue([
+      for key, w in var.wlans : w.pmf_mode == null || contains(["disabled", "optional", "required"], w.pmf_mode)
+    ])
+    error_message = "wlans[*].pmf_mode, when set, must be \"disabled\", \"optional\" or \"required\"."
+  }
+
+  validation {
+    condition     = alltrue([for key, w in var.wlans : w.wpa3 || w.wpa3_mode == null])
+    error_message = "wlans[*].wpa3_mode needs wpa3 = true: a WPA2-only WLAN has no WPA3 mode."
+  }
+
+  # WPA3-SAE requires management-frame protection, and without the WPA2
+  # fallback nothing may join with it off.
+  validation {
+    condition = alltrue([
+      for key, w in var.wlans :
+      !w.wpa3 || (w.pmf_mode != "disabled" && (w.wpa3_mode != "only" || w.pmf_mode == null || w.pmf_mode == "required"))
+    ])
+    error_message = "Under wpa3 = true, wlans[*].pmf_mode cannot be \"disabled\", and wpa3_mode = \"only\" takes pmf_mode \"required\" (its default when unset)."
   }
 }
 
