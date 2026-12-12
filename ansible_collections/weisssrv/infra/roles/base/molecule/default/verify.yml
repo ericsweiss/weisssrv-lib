@@ -427,3 +427,952 @@
       loop: "{{ lockout_matrix }}"
       loop_control:
         label: "{{ item.admin_user }}/{{ item.permit_root }}/pw={{ item.password_auth }}"
+
+# The attended entry points: the normal converge above wrote none of their
+# files, and each refuses a run that did not name this host or did not ask.
+- name: Verify the attended entry points change nothing until they are asked to
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    attended_paths:
+      - /usr/local/sbin/weisssrv-apt-sim
+      - /usr/local/sbin/weisssrv-openssh-rollback
+      - /etc/systemd/system/weisssrv-openssh-rollback.service
+      - /etc/systemd/system/weisssrv-openssh-rollback.timer
+      - /var/lib/weisssrv
+      - /etc/apt/preferences.d/weisssrv-openssh
+      - /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+      - /etc/cloud/cloud.cfg.d/99-weisssrv-keep-ssh-host-keys.cfg
+  tasks:
+    - name: Look for every file the attended entry points write
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ attended_paths }}"
+      register: attended_before
+
+    - name: Assert the normal converge wrote none of them
+      ansible.builtin.assert:
+        that:
+          - attended_before.results | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          The normal converge wrote attended files:
+          {{ attended_before.results | selectattr('stat.exists') | map(attribute='item') | list }}
+
+    - name: Run the package step for a host the run did not name
+      block:
+        - name: Include the package step with another host named
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: openssh-package
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: [another-host]
+            base_openssh_package_state: distro
+      rescue:
+        - name: Record the package step's refusal
+          ansible.builtin.set_fact:
+            package_step_refusal: "{{ ansible_failed_task.name }}"
+
+    - name: Run the package step without the apply switch
+      block:
+        - name: Include the package step with base_attended_apply at its default
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: openssh-package
+          vars:
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_openssh_package_state: distro
+      rescue:
+        - name: Record the package step's refusal without the switch
+          ansible.builtin.set_fact:
+            package_no_apply_refusal: "{{ ansible_failed_task.name }}"
+
+    - name: Run the host key guard for a host the run did not name
+      block:
+        - name: Include the host key guard with another host named
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: [another-host]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9901
+      rescue:
+        - name: Record the host key guard's refusal of another host
+          ansible.builtin.set_fact:
+            guard_other_host_refusal: "{{ ansible_failed_task.name }}"
+
+    - name: Run the host key guard without the apply switch
+      block:
+        - name: Include the host key guard with base_attended_apply at its default
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9901
+      rescue:
+        - name: Record the host key guard's refusal without the switch
+          ansible.builtin.set_fact:
+            guard_no_apply_refusal: "{{ ansible_failed_task.name }}"
+
+    - name: Look again for every file the attended entry points write
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ attended_paths }}"
+      register: attended_after
+
+    - name: Assert each entry point refused at its first task and wrote nothing
+      ansible.builtin.assert:
+        that:
+          - package_step_refusal | default('') is search('Assert this attended run applies to this host alone')
+          - package_no_apply_refusal | default('') is search('Assert this attended run applies to this host alone')
+          - guard_other_host_refusal | default('') is search('Assert this attended run applies to this host alone')
+          - guard_no_apply_refusal | default('') is search('Assert this attended run applies to this host alone')
+          - attended_after.results | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          refusals: {{ package_step_refusal | default('none') }} /
+          {{ package_no_apply_refusal | default('none') }} /
+          {{ guard_other_host_refusal | default('none') }} /
+          {{ guard_no_apply_refusal | default('none') }}; files written:
+          {{ attended_after.results | selectattr('stat.exists') | map(attribute='item') | list }}
+
+# The backports state on the distribution's OpenSSH refuses before its first
+# write. The image ships the package hook; the timer cases move it aside.
+- name: Verify the package step refuses the install over a package hook or an armed revert
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    hook: /usr/sbin/policy-rc.d
+    step_paths:
+      - /var/lib/weisssrv
+      - /usr/local/sbin/weisssrv-apt-sim
+      - /usr/local/sbin/weisssrv-openssh-rollback
+      - /etc/systemd/system/weisssrv-openssh-rollback.service
+  tasks:
+    - name: Look for the package hook the image ships
+      ansible.builtin.stat:
+        path: "{{ hook }}"
+      register: image_hook
+
+    - name: Run the backports state with the package hook in place
+      block:
+        - name: Include the package step's backports state with the package hook present
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: openssh-package
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_openssh_package_state: backports
+            base_openssh_backport_version: "1:10.6p2-1~bpo13+1"
+      rescue:
+        - name: Record the refusal with the package hook present
+          ansible.builtin.set_fact:
+            install_refusals: "{{ install_refusals | default([]) + [[ansible_failed_task.name, ansible_failed_result.msg]] }}"
+
+    - name: Run the backports state with each revert timer armed
+      block:
+        - name: Move the package hook aside and arm a stand-in sshd revert timer
+          ansible.builtin.shell: |
+            set -euo pipefail
+            mv {{ hook }} {{ hook }}.aside
+            printf '[Timer]\nOnActiveSec=1h\n\n[Install]\nWantedBy=timers.target\n' \
+              > /etc/systemd/system/weisssrv-ssh-revert.timer
+            systemctl daemon-reload
+            systemctl enable weisssrv-ssh-revert.timer
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Run the backports state with the sshd revert timer armed
+          block:
+            - name: Include the package step's backports state with weisssrv-ssh-revert.timer armed
+              ansible.builtin.include_role:
+                name: weisssrv.infra.base
+                tasks_from: openssh-package
+              vars:
+                base_attended_apply: true
+                base_attended_hosts: ["{{ inventory_hostname }}"]
+                base_openssh_package_state: backports
+                base_openssh_backport_version: "1:10.6p2-1~bpo13+1"
+          rescue:
+            - name: Record the refusal with the sshd revert timer armed
+              ansible.builtin.set_fact:
+                install_refusals: "{{ install_refusals | default([]) + [[ansible_failed_task.name, ansible_failed_result.msg]] }}"
+
+        - name: Swap the stand-in for an armed package revert timer
+          ansible.builtin.shell: |
+            set -euo pipefail
+            systemctl disable weisssrv-ssh-revert.timer
+            mv /etc/systemd/system/weisssrv-ssh-revert.timer /etc/systemd/system/weisssrv-openssh-rollback.timer
+            systemctl daemon-reload
+            systemctl enable weisssrv-openssh-rollback.timer
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Run the backports state with the package revert timer armed
+          block:
+            - name: Include the package step's backports state with weisssrv-openssh-rollback.timer armed
+              ansible.builtin.include_role:
+                name: weisssrv.infra.base
+                tasks_from: openssh-package
+              vars:
+                base_attended_apply: true
+                base_attended_hosts: ["{{ inventory_hostname }}"]
+                base_openssh_package_state: backports
+                base_openssh_backport_version: "1:10.6p2-1~bpo13+1"
+          rescue:
+            - name: Record the refusal with the package revert timer armed
+              ansible.builtin.set_fact:
+                install_refusals: "{{ install_refusals | default([]) + [[ansible_failed_task.name, ansible_failed_result.msg]] }}"
+      always:
+        - name: Remove the stand-in timers and put the package hook back
+          ansible.builtin.shell: |
+            set -euo pipefail
+            for timer in weisssrv-ssh-revert.timer weisssrv-openssh-rollback.timer; do
+              systemctl disable "$timer" >/dev/null 2>&1 || true
+              rm -f "/etc/systemd/system/$timer"
+            done
+            systemctl daemon-reload
+            if [ -e {{ hook }}.aside ]; then mv {{ hook }}.aside {{ hook }}; fi
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+    - name: Look for what the package step writes after the refusals
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ step_paths + ['/etc/systemd/system/weisssrv-openssh-rollback.timer'] }}"
+      register: install_refusal_paths
+
+    - name: Look for the package hook after the refusals
+      ansible.builtin.stat:
+        path: "{{ hook }}"
+      register: hook_after
+
+    - name: Assert each refusal came from the install's own guard, for its own reason, and wrote nothing
+      vars:
+        refusal: Refuse the install over a backport, with a revert armed or a package hook
+      ansible.builtin.assert:
+        that:
+          - image_hook.stat.exists
+          - install_refusals | default([]) | map('first') | list == [refusal, refusal, refusal]
+          - install_refusals[0][1] is search('armed:\\s+none\\), no package rollback or install running \\(running:\\s+none\\)')
+          - install_refusals[1][1] is search('armed:\\s+weisssrv-ssh-revert\\.timer\\)')
+          - install_refusals[2][1] is search('armed:\\s+weisssrv-openssh-rollback\\.timer\\)')
+          - install_refusal_paths.results | selectattr('stat.exists') | list | length == 0
+          - hook_after.stat.exists
+        fail_msg: >-
+          refusals: {{ install_refusals | default([]) }}; written:
+          {{ install_refusal_paths.results | selectattr('stat.exists') | map(attribute='item') | list }}
+
+# qm and pvesm stand-ins serve synthetic guests from /tmp/guard-fixtures, the
+# node is this host, and the VM ids are from no real range.
+- name: Verify the cloud-init host key guard
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    guard_file: /etc/cloud/cloud.cfg.d/99-weisssrv-keep-ssh-host-keys.cfg
+    fixture_uuid: 3f0c9a52-6d1e-4b7a-9c2d-5e8f1a2b3c4d
+    # 9902 spells the uuid in capitals, 9903 behind other smbios1 fields.
+    guard_configs:
+      "9901": "name: guard-plain\nsmbios1: uuid={{ guard_uuid }}\n"
+      "9902": "name: guard-clean\nsmbios1: uuid={{ guard_uuid | upper }}\ncicustom: user=local:snippets/9902-user.yaml\n"
+      "9903": "name: guard-deletekeys\nsmbios1: base64=1,manufacturer=dGVzdA==,uuid={{ guard_uuid }}\ncicustom: user=local:snippets/9903-user.yaml\n"
+      "9904": "name: guard-genkeytypes\nsmbios1: uuid={{ guard_uuid }}\ncicustom: user=local:snippets/9904-user.yaml\n"
+      "9905": "name: guard-vendor\nsmbios1: uuid={{ guard_uuid }}\ncicustom: network=local:snippets/n.yaml,vendor=local:snippets/9905-vendor.yaml\n"
+      "9906": "name: guard-unreadable\nsmbios1: uuid={{ guard_uuid }}\ncicustom: user=local:snippets/9906-absent.yaml\n"
+      "9907": "name: guard-other-guest\nsmbios1: uuid=00000000-0000-4000-8000-000000009907\n"
+      "9908": "name: guard-no-uuid\nvmgenid: 00000000-0000-4000-8000-000000009908\n"
+    guard_snippets:
+      9902-user.yaml: "#cloud-config\npackage_upgrade: false\n"
+      9903-user.yaml: "#cloud-config\nssh_deletekeys: true\n"
+      9904-user.yaml: "#cloud-config\nssh_genkeytypes: [rsa, ed25519]\n"
+      9905-vendor.yaml: "#cloud-config\nssh_deletekeys: true\n"
+  tasks:
+    - name: Read the test guest's SMBIOS UUID
+      ansible.builtin.slurp:
+        src: /sys/class/dmi/id/product_uuid
+      register: guard_dmi
+      failed_when: false
+
+    - name: Note the UUID the synthetic guests of this host carry
+      ansible.builtin.set_fact:
+        guard_uuid: "{{ (guard_dmi.content | b64decode | trim | lower) if guard_dmi.content is defined else fixture_uuid }}"
+
+    - name: Create the fixture directory for the synthetic guests
+      ansible.builtin.file:
+        path: /tmp/guard-fixtures/snippets
+        state: directory
+        mode: "0755"
+
+    - name: Write the synthetic guest configs
+      ansible.builtin.copy:
+        dest: "/tmp/guard-fixtures/{{ item.key }}.conf"
+        content: "{{ item.value }}"
+        mode: "0644"
+      loop: "{{ guard_configs | dict2items }}"
+
+    - name: Write the synthetic cicustom snippets
+      ansible.builtin.copy:
+        dest: "/tmp/guard-fixtures/snippets/{{ item.key }}"
+        content: "{{ item.value }}"
+        mode: "0644"
+      loop: "{{ guard_snippets | dict2items }}"
+
+    - name: Install qm and pvesm stand-ins that read the fixtures
+      ansible.builtin.copy:
+        dest: "/usr/local/bin/{{ item.name }}"
+        content: "{{ item.body }}"
+        mode: "0755"
+      loop:
+        - name: qm
+          body: |
+            #!/bin/sh
+            [ "$1" = config ] && [ -f "/tmp/guard-fixtures/$2.conf" ] || { echo "VM $2 does not exist" >&2; exit 2; }
+            cat "/tmp/guard-fixtures/$2.conf"
+        - name: pvesm
+          body: |
+            #!/bin/sh
+            [ "$1" = path ] || exit 2
+            echo "/tmp/guard-fixtures/snippets/${2#*snippets/}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Run the host key guard on a host without cloud-init
+      block:
+        - name: Include the host key guard before cloud-init is installed
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9901
+      rescue:
+        - name: Record the refusal without cloud-init
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Install cloud-init, whose schema check validates the guard
+      ansible.builtin.apt:
+        name: cloud-init
+        state: present
+        install_recommends: false
+
+    # A host without SMBIOS (an arm64 virtual machine) has no DMI directory, so
+    # a tmpfs over /sys/class serves the fixture UUID at the same path.
+    - name: Give a test host without DMI the fixture SMBIOS UUID
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mount -t tmpfs -o size=1m,mode=0755 guard-dmi /sys/class
+        mkdir -p /sys/class/dmi/id
+        printf '%s\n' {{ fixture_uuid | quote }} > /sys/class/dmi/id/product_uuid
+        chmod 0400 /sys/class/dmi/id/product_uuid
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when: guard_dmi.content is not defined
+
+    - name: Run the host key guard for a user snippet that sets ssh_deletekeys
+      block:
+        - name: Include the host key guard for guest 9903
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9903
+      rescue:
+        - name: Record the refusal of guest 9903
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Run the host key guard for a user snippet that sets ssh_genkeytypes
+      block:
+        - name: Include the host key guard for guest 9904
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9904
+      rescue:
+        - name: Record the refusal of guest 9904
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Run the host key guard for a vendor snippet that sets ssh_deletekeys
+      block:
+        - name: Include the host key guard for guest 9905
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9905
+      rescue:
+        - name: Record the refusal of guest 9905
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Run the host key guard for a snippet that cannot be read
+      block:
+        - name: Include the host key guard for guest 9906
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9906
+      rescue:
+        - name: Record the refusal of guest 9906
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Run the host key guard for a VM id whose smbios1 uuid is another guest's
+      block:
+        - name: Include the host key guard for guest 9907
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9907
+      rescue:
+        - name: Record the refusal of guest 9907
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Run the host key guard for a VM id with no smbios1 uuid
+      block:
+        - name: Include the host key guard for guest 9908
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: ssh-host-key-guard
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+            base_ssh_host_key_guard_vmid: 9908
+      rescue:
+        - name: Record the refusal of guest 9908
+          ansible.builtin.set_fact:
+            guard_refusals: "{{ guard_refusals | default([]) + [ansible_failed_task.name] }}"
+
+    - name: Look for the guard after the refusals
+      ansible.builtin.stat:
+        path: "{{ guard_file }}"
+      register: guard_after_refusals
+
+    - name: Assert every refusal came from its own guard and wrote nothing
+      ansible.builtin.assert:
+        that:
+          - guard_refusals | default([]) | length == 7
+          - guard_refusals[0] is search('Assert cloud-init is installed to read the guard')
+          - >-
+            guard_refusals[1:5] | select('search', 'Refuse a cicustom snippet that sets the host key options')
+            | list | length == 4
+          - >-
+            guard_refusals[5:] | select('search', 'Refuse a VM id that does not name this guest')
+            | list | length == 2
+          - not guard_after_refusals.stat.exists
+        fail_msg: "refusals: {{ guard_refusals | default([]) }}; guard written: {{ guard_after_refusals.stat.exists }}"
+
+    - name: Apply the guard to a guest whose user snippet leaves the host keys alone
+      ansible.builtin.include_role:
+        name: weisssrv.infra.base
+        tasks_from: ssh-host-key-guard
+      vars:
+        base_attended_apply: true
+        base_attended_hosts: ["{{ inventory_hostname }}"]
+        base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+        base_ssh_host_key_guard_vmid: 9902
+
+    - name: Read the guard as written
+      ansible.builtin.stat:
+        path: "{{ guard_file }}"
+        get_checksum: true
+      register: guard_first
+
+    - name: Read the guard's content
+      ansible.builtin.slurp:
+        src: "{{ guard_file }}"
+      register: guard_content
+
+    - name: Validate the guard with cloud-init's own schema check
+      ansible.builtin.command:
+        argv: [cloud-init, schema, --config-file, "{{ guard_file }}"]
+      changed_when: false
+
+    - name: Apply the guard again to a guest with no cicustom snippet
+      ansible.builtin.include_role:
+        name: weisssrv.infra.base
+        tasks_from: ssh-host-key-guard
+      vars:
+        base_attended_apply: true
+        base_attended_hosts: ["{{ inventory_hostname }}"]
+        base_ssh_host_key_guard_node: "{{ inventory_hostname }}"
+        base_ssh_host_key_guard_vmid: 9901
+
+    - name: Read the guard after the second run
+      ansible.builtin.stat:
+        path: "{{ guard_file }}"
+        get_checksum: true
+      register: guard_second
+
+    - name: Assert the guard holds exactly the two lines, root-owned, and a re-run keeps it
+      ansible.builtin.assert:
+        that:
+          - >-
+            (guard_content.content | b64decode).splitlines() == ['#cloud-config', 'ssh_deletekeys: false']
+          - (guard_content.content | b64decode | length) == 36
+          - guard_first.stat.mode == '0644'
+          - guard_first.stat.pw_name == 'root'
+          - guard_second.stat.checksum == guard_first.stat.checksum
+          - guard_second.stat.mtime == guard_first.stat.mtime
+        fail_msg: "guard: {{ guard_content.content | b64decode }} {{ guard_first.stat.mode }}"
+
+    - name: Take the fixture SMBIOS UUID away again
+      ansible.builtin.command:
+        argv: [umount, /sys/class]
+      changed_when: true
+      when: guard_dmi.content is not defined
+
+# The package rollback on the distribution's own OpenSSH: the saved set is the
+# installed one, so step 4 changes no package, and every other step is real.
+# Socket-active, socket-inactive (as a package update leaves it), standalone.
+- name: Verify the OpenSSH package rollback on both unit layouts
+  hosts: all
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../../defaults/main.yml
+  vars:
+    role_dir: "{{ playbook_dir | dirname | dirname }}"
+    debs: /var/lib/weisssrv/openssh-debs
+    openssh_set: [openssh-client, openssh-server, openssh-sftp-server]
+    pinned_files:
+      - /etc/apt/preferences.d/weisssrv-openssh
+      - /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+    # socket-not-loaded: standalone with the ssh.socket unit file moved aside.
+    rollback_cases:
+      - {name: standalone, layout: standalone, marker: false, args: "", socket: inactive, restarted: true}
+      - {name: socket-inactive, layout: socket-inactive, marker: false, args: "", socket: active, restarted: true}
+      - {name: socket-active, layout: socket-active, marker: false, args: "", socket: active, restarted: true}
+      - {name: recorded-standalone, layout: socket-inactive, marker: true, args: "", socket: inactive, restarted: true}
+      - {name: packages-only, layout: standalone, marker: false, args: --packages-only, socket: inactive, restarted: false}
+      - name: socket-not-loaded
+        layout: standalone
+        marker: false
+        args: ""
+        socket: inactive
+        restarted: true
+        unloaded: true
+  tasks:
+    - name: Bring the OpenSSH set to the archive's current version, which can be downloaded
+      ansible.builtin.apt:
+        name: "{{ openssh_set }}"
+        state: latest
+        only_upgrade: true
+        update_cache: true
+
+    - name: Read the installed openssh-server version
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${Version}", openssh-server]
+      register: openssh_installed
+      changed_when: false
+
+    - name: Install the simulation tool and the rollback script as the package step does
+      ansible.builtin.copy:
+        src: "{{ role_dir }}/files/{{ item.src }}"
+        dest: "/usr/local/sbin/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - {src: weisssrv-apt-sim.sh, dest: weisssrv-apt-sim}
+        - {src: weisssrv-openssh-rollback.sh, dest: weisssrv-openssh-rollback}
+
+    - name: Create the directories for the saved packages and the pinned apt files
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ debs }}", mode: "0700"}
+        - {path: /tmp/openssh-pinned, mode: "0755"}
+
+    # The installed version stands in for the backport, so the pin is visible
+    # in apt-cache policy without a backport installed.
+    - name: Render the role's apt preferences and backports source
+      ansible.builtin.template:
+        src: "{{ role_dir }}/templates/{{ item.src }}"
+        dest: "/tmp/openssh-pinned/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: weisssrv-openssh.pref.j2, dest: preferences}
+        - {src: weisssrv-openssh-backports.sources.j2, dest: backports.sources}
+      vars:
+        base_openssh_backport_version: "{{ openssh_installed.stdout }}"
+
+    - name: Simulate and save the installed set with the role's own apt files
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/weisssrv-apt-sim
+          - -v
+          - "{{ openssh_installed.stdout }}"
+          - -p
+          - "{{ openssh_set | join(' ') }}"
+          - -d
+          - "{{ debs }}"
+          - -s
+          - /tmp/openssh-pinned/backports.sources
+          - -r
+          - /tmp/openssh-pinned/preferences
+      register: openssh_simulation
+      changed_when: true
+
+    - name: Assert the simulation passed, left apt's state alone and saved the set
+      ansible.builtin.assert:
+        that:
+          - "'CHECK: only the install set changes' in openssh_simulation.stdout"
+          - "'UNCHANGED (path, mode, owner, size, mtime, sha256)' in openssh_simulation.stdout"
+          - "'RESULT rc=0' in openssh_simulation.stdout"
+        fail_msg: "{{ openssh_simulation.stdout_lines[-30:] }}"
+
+    - name: Record the rollback target
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/weisssrv-openssh-rollback, --record]
+      register: openssh_record
+      changed_when: true
+
+    - name: Read the recorded rollback target
+      ansible.builtin.slurp:
+        src: "{{ debs }}/rollback-target"
+      register: openssh_target
+
+    - name: Assert the target names the installed version and an OpenSSH banner
+      ansible.builtin.assert:
+        that:
+          - ('version=' ~ openssh_installed.stdout) in (openssh_target.content | b64decode).splitlines()
+          - (openssh_target.content | b64decode) is search('(?m)^banner=SSH-2\\.0-OpenSSH_')
+
+    - name: Pin, hold and add the backports source as the install's steps 4 and 5 do
+      ansible.builtin.shell: |
+        set -euo pipefail
+        install -m 0644 /tmp/openssh-pinned/preferences /etc/apt/preferences.d/weisssrv-openssh
+        install -m 0644 /tmp/openssh-pinned/backports.sources /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+        apt-get update -qq
+        apt-cache policy openssh-server
+      args:
+        executable: /bin/bash
+      register: openssh_pinned_policy
+      changed_when: true
+
+    - name: Assert apt reads the role's pin and its backports bar
+      ansible.builtin.assert:
+        that:
+          - openssh_pinned_policy.stdout is search('(?m)^ \\*\\*\\* ' ~ (openssh_installed.stdout | regex_escape) ~ ' 990$')
+          - openssh_pinned_policy.stdout is search('(?m)^ +[^ ]+~bpo[^ ]* -1$')
+          - openssh_pinned_policy.stdout is search('(?m)-backports/main')
+        fail_msg: "{{ openssh_pinned_policy.stdout_lines }}"
+
+    - name: Run the rollback script from a pinned, held state on each unit layout
+      ansible.builtin.shell: |
+        set -euo pipefail
+        install -m 0644 /tmp/openssh-pinned/preferences /etc/apt/preferences.d/weisssrv-openssh
+        install -m 0644 /tmp/openssh-pinned/backports.sources /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+        apt-mark hold {{ openssh_set | join(' ') }} >/dev/null
+        rm -f /var/lib/weisssrv/ssh-listener-standalone
+        if [ -z {{ item.args | quote }} ]; then : > /etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf; fi
+        if [ {{ item.layout }} = standalone ]; then
+          systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+          # Enabling ssh.service while it runs disabled adds its sshd.service
+          # alias, and systemd then loses the running unit: stop it first.
+          systemctl stop ssh.service
+          systemctl enable ssh.service >/dev/null
+          systemctl start ssh.service
+        else
+          systemctl disable --now ssh.service >/dev/null 2>&1
+          systemctl enable --now ssh.socket >/dev/null 2>&1
+          timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/22; head -c 4 <&3' >/dev/null
+        fi
+        if [ {{ item.layout }} = socket-inactive ]; then systemctl stop ssh.socket; fi
+        if [ {{ item.marker | lower }} = true ]; then : > /var/lib/weisssrv/ssh-listener-standalone; fi
+        fragment=""
+        if [ {{ item.unloaded | default(false) | lower }} = true ]; then
+          fragment="$(systemctl show -p FragmentPath --value ssh.socket)"
+          mv "$fragment" "$fragment.aside"
+          systemctl daemon-reload
+        fi
+        before="$(systemctl show -p InvocationID --value ssh.service)"
+        rc=0
+        out="$(/usr/local/sbin/weisssrv-openssh-rollback {{ item.args }} 2>&1)" || rc=$?
+        after="$(systemctl show -p InvocationID --value ssh.service)"
+        load="$(systemctl show -p LoadState --value ssh.socket)"
+        socket="$(systemctl show -p ActiveState --value ssh.socket)"
+        if [ -n "$fragment" ]; then
+          mv "$fragment.aside" "$fragment"
+          systemctl daemon-reload
+        fi
+        left=""
+        for f in {{ pinned_files | join(' ') }} /etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf; do
+          if [ -e "$f" ]; then left="$left $f"; fi
+        done
+        jq -n --arg rc "$rc" --arg last "$(tail -n 1 <<<"$out")" \
+          --arg service "$(systemctl show -p ActiveState --value ssh.service)" \
+          --arg socket "$socket" --arg load "$load" \
+          --arg restarted "$([ "$before" != "$after" ] && echo true || echo false)" \
+          --arg left "${left# }" --arg held "$(apt-mark showhold {{ openssh_set | join(' ') }})" \
+          '{rc: $rc, last: $last, service: $service, socket: $socket, load: $load,
+            restarted: $restarted, left: $left, held: $held}'
+      args:
+        executable: /bin/bash
+      loop: "{{ rollback_cases }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: openssh_rollbacks
+      changed_when: true
+
+    - name: Assert each rollback passed and left the listener on its layout
+      vars:
+        outcome: "{{ item.stdout | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - outcome.rc == '0'
+          - outcome.last is search('rolled back to ' ~ (openssh_installed.stdout | regex_escape))
+          - outcome.service == 'active'
+          - outcome.socket == item.item.socket
+          - outcome.load == ('not-found' if item.item.unloaded | default(false) else 'loaded')
+          - outcome.restarted == (item.item.restarted | string | lower)
+          - outcome.left == ''
+          - outcome.held == ''
+        fail_msg: "{{ item.item.name }}: {{ outcome }}"
+      loop: "{{ openssh_rollbacks.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Run the backports state after rollbacks no distro state has accepted
+      block:
+        - name: Move the image's package hook aside so only the start mark stands in the way
+          ansible.builtin.command:
+            argv: [mv, /usr/sbin/policy-rc.d, /usr/sbin/policy-rc.d.aside]
+          changed_when: true
+
+        - name: Include the package step's backports state with the rollback start mark present
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: openssh-package
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_openssh_package_state: backports
+            base_openssh_backport_version: "1:10.6p2-1~bpo13+1"
+      rescue:
+        - name: Record the refusal with the rollback start mark present
+          ansible.builtin.set_fact:
+            install_after_rollback: "{{ [ansible_failed_task.name, ansible_failed_result.msg] }}"
+      always:
+        - name: Put the package hook back
+          ansible.builtin.command:
+            argv: [mv, /usr/sbin/policy-rc.d.aside, /usr/sbin/policy-rc.d]
+            removes: /usr/sbin/policy-rc.d.aside
+
+    - name: Look for the rollback start mark and the backport's saved set
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ debs }}/rollback-started"
+        - "{{ debs }}/1_10.6p2-1-bpo13+1"
+      register: rollback_mark
+
+    - name: Assert the rollbacks left their mark and the backports state refused on it alone
+      ansible.builtin.assert:
+        that:
+          - rollback_mark.results[0].stat.exists
+          - not rollback_mark.results[1].stat.exists
+          - install_after_rollback[0] | default('') == 'Refuse the install over a backport, with a revert armed or a package hook'
+          - install_after_rollback[1] is search('rollback started:\\s+yes')
+          - install_after_rollback[1] is search('armed:\\s+none\\)')
+        fail_msg: "{{ install_after_rollback | default('no refusal') }}; mark: {{ rollback_mark.results[0].stat.exists }}"
+
+    - name: Return the listener to the standalone layout
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm -f /var/lib/weisssrv/ssh-listener-standalone
+        systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+        systemctl enable --now ssh.service
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Pin and hold again for the package step, with the post-quantum drop-in present
+      ansible.builtin.shell: |
+        set -euo pipefail
+        install -m 0644 /tmp/openssh-pinned/preferences /etc/apt/preferences.d/weisssrv-openssh
+        install -m 0644 /tmp/openssh-pinned/backports.sources /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+        apt-mark hold {{ openssh_set | join(' ') }} >/dev/null
+        : > /etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Run the package step's distro state before step 1
+      block:
+        - name: Include the package step while 20-weisssrv-pqsig.conf is present
+          ansible.builtin.include_role:
+            name: weisssrv.infra.base
+            tasks_from: openssh-package
+          vars:
+            base_attended_apply: true
+            base_attended_hosts: ["{{ inventory_hostname }}"]
+            base_openssh_package_state: distro
+      rescue:
+        - name: Record the package step's refusal before step 1
+          ansible.builtin.set_fact:
+            distro_before_step_one: "{{ ansible_failed_task.name }}"
+
+    - name: Look for the pinned files after the refusal
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ pinned_files }}"
+      register: pinned_after_refusal
+
+    - name: Assert the refusal came first and changed nothing
+      ansible.builtin.assert:
+        that:
+          - distro_before_step_one | default('') is search('Refuse the rollback before step 1')
+          - pinned_after_refusal.results | selectattr('stat.exists') | list | length == 2
+
+    - name: Remove the post-quantum drop-in, as the attended run's step 1 does
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf
+        state: absent
+
+    - name: Run the package step's distro state
+      ansible.builtin.include_role:
+        name: weisssrv.infra.base
+        tasks_from: openssh-package
+      vars:
+        base_attended_apply: true
+        base_attended_hosts: ["{{ inventory_hostname }}"]
+        base_openssh_package_state: distro
+
+    - name: Read the rollback unit, the holds, the pinned files and the start mark after the distro state
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl show -p Result -p InvocationID weisssrv-openssh-rollback-run.service
+        echo "held=$(apt-mark showhold {{ openssh_set | join(' ') }} | tr '\n' ' ')"
+        for f in {{ pinned_files | join(' ') }} {{ debs }}/rollback-started; do [ ! -e "$f" ] || echo "left=$f"; done
+      args:
+        executable: /bin/bash
+      register: distro_first
+      changed_when: false
+
+    - name: Run the package step's distro state again on a host already back
+      ansible.builtin.include_role:
+        name: weisssrv.infra.base
+        tasks_from: openssh-package
+      vars:
+        base_attended_apply: true
+        base_attended_hosts: ["{{ inventory_hostname }}"]
+        base_openssh_package_state: distro
+
+    - name: Read the rollback unit after the second distro run
+      ansible.builtin.command:
+        argv: [systemctl, show, -p, InvocationID, weisssrv-openssh-rollback-run.service]
+      register: distro_second
+      changed_when: false
+
+    - name: Assert the unit rolled back once, the start mark is cleared and the second run started nothing
+      ansible.builtin.assert:
+        that:
+          - "'Result=success' in distro_first.stdout_lines"
+          - "'held= ' in distro_first.stdout_lines or 'held=' in distro_first.stdout_lines"
+          - distro_first.stdout_lines | select('match', '^left=') | list | length == 0
+          - distro_second.stdout_lines[0] in distro_first.stdout_lines
+        fail_msg: "{{ distro_first.stdout_lines }} / {{ distro_second.stdout_lines }}"
+
+    # A rollback that refuses still disables its timer, because ExecStartPre
+    # runs before ExecStart; the timer would otherwise fire again at boot.
+    - name: Install the package revert units with a five-second delay
+      ansible.builtin.template:
+        src: "{{ role_dir }}/templates/{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - weisssrv-openssh-rollback.service
+        - weisssrv-openssh-rollback.timer
+      vars:
+        base_openssh_package_revert_seconds: 5
+
+    - name: Hide the rollback target so the timed run refuses
+      ansible.builtin.command:
+        argv: [mv, "{{ debs }}/rollback-target", "{{ debs }}/rollback-target.aside"]
+      changed_when: true
+
+    - name: Arm the package revert timer
+      ansible.builtin.systemd:
+        name: weisssrv-openssh-rollback.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Wait for the timed rollback to run
+      ansible.builtin.command:
+        argv: [systemctl, show, -p, ActiveState, --value, weisssrv-openssh-rollback.service]
+      register: timed_state
+      until: timed_state.stdout == 'failed'
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Read the timed run's result, its log and the timer's state
+      ansible.builtin.shell: |
+        set -euo pipefail
+        unit=weisssrv-openssh-rollback.service
+        systemctl show -p Result -p ExecMainStatus "$unit"
+        echo "timer=$(systemctl is-enabled weisssrv-openssh-rollback.timer || true)"
+        journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value "$unit")"
+      args:
+        executable: /bin/bash
+      register: timed_result
+      changed_when: false
+
+    - name: Assert the timed run refused and its timer is no longer armed
+      ansible.builtin.assert:
+        that:
+          - "'Result=exit-code' in timed_result.stdout_lines"
+          - "'ExecMainStatus=3' in timed_result.stdout_lines"
+          - "'timer=disabled' in timed_result.stdout_lines"
+          - >-
+            timed_result.stdout is search('REFUSED: no rollback target recorded')
+        fail_msg: "{{ timed_result.stdout_lines }}"
+
+    - name: Put the rollback target back and clear the failed unit
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mv {{ debs }}/rollback-target.aside {{ debs }}/rollback-target
+        systemctl reset-failed weisssrv-openssh-rollback.service
+      args:
+        executable: /bin/bash
+      changed_when: true

@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# Enabled under timers.target, so it also fires that delay after a reboot. A
+# brand-new login cancels it; a verified rollback disables it.
+[Unit]
+Description=Pending OpenSSH package rollback
+
+[Timer]
+OnActiveSec={{ base_openssh_package_revert_seconds | int }}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

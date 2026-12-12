@@ -50,7 +50,7 @@ pins (docs/VERSIONING.md).
 spec:
   inputs:
     lib_ref:
-      default: v0.30.2
+      default: v0.31.0
 ---
 include:
   - project: eric/weisssrv-lib

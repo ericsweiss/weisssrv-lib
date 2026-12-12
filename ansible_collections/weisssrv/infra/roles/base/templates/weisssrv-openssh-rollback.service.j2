@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+# Disabling the timer comes first: ExecStartPost does not run after a failed
+# ExecStart, and a timer left enabled would roll back again at every boot.
+[Unit]
+Description=Return OpenSSH to the saved distribution packages
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/systemctl disable weisssrv-openssh-rollback.timer
+ExecStart=/usr/local/sbin/weisssrv-openssh-rollback

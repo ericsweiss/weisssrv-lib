@@ -1,0 +1,607 @@
+---
+# Attended entry point, reached only through tasks_from: moves OpenSSH to the
+# approved backport (state backports) or back to the saved distribution
+# packages (state distro). Order, inputs and recovery: the role README.
+
+- name: Assert this attended run applies to this host alone
+  ansible.builtin.assert:
+    that:
+      - base_attended_apply | bool
+      - base_attended_hosts is sequence
+      - base_attended_hosts is not string
+      - base_attended_hosts is not mapping
+      - inventory_hostname in base_attended_hosts
+      - ansible_play_batch == [inventory_hostname]
+    fail_msg: >-
+      {{ inventory_hostname }}: an attended step runs only with
+      base_attended_apply true, on a host listed in base_attended_hosts, one
+      host per batch (serial: 1). Nothing was changed.
+    quiet: true
+
+# The suite comes from gathered facts; without them it would name no suite.
+- name: Assert the OpenSSH package step was asked for a state it knows
+  ansible.builtin.assert:
+    that:
+      - base_openssh_package_state in ['backports', 'distro']
+      - base_openssh_package_state == 'distro' or '~bpo' in base_openssh_backport_version
+      - base_openssh_package_state == 'distro' or base_openssh_backports_suite is match('^[a-z]+-backports$')
+      - not ansible_check_mode
+    fail_msg: >-
+      base_openssh_package_state must be backports, with
+      base_openssh_backport_version a backports version and
+      base_openssh_backports_suite a codename's backports suite, or distro;
+      the step has no check mode (weisssrv-apt-sim is its dry run). Nothing
+      was changed.
+    quiet: true
+
+- name: Read the installed openssh-server version
+  ansible.builtin.command:
+    argv: [dpkg-query, -W, "-f=${Version}", openssh-server]
+  register: _base_openssh_installed
+  changed_when: false
+
+- name: Read whether an SSH or an OpenSSH package revert timer is armed
+  ansible.builtin.command:
+    argv: [systemctl, is-enabled, "{{ item }}"]
+  loop:
+    - weisssrv-ssh-revert.timer
+    - weisssrv-openssh-rollback.timer
+  register: _base_openssh_timers
+  changed_when: false
+  failed_when: false
+
+- name: Look for the package hook and the drop-in the step depends on
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/sbin/policy-rc.d
+    - /etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf
+  register: _base_openssh_paths
+
+- name: Look for the rollback script, its target, its start mark and the pinned apt files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/sbin/weisssrv-openssh-rollback
+    - /var/lib/weisssrv/openssh-debs/rollback-target
+    - /var/lib/weisssrv/openssh-debs/rollback-started
+    - /etc/apt/preferences.d/weisssrv-openssh
+    - /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+  register: _base_openssh_rollback_paths
+
+- name: Read the recorded rollback target
+  ansible.builtin.slurp:
+    src: /var/lib/weisssrv/openssh-debs/rollback-target
+  register: _base_openssh_target
+  when: _base_openssh_rollback_paths.results[1].stat.exists
+
+# A rollback holds its lock for the whole run; a unit that is still starting
+# may not hold it yet.
+- name: Read whether a package rollback or install is running
+  ansible.builtin.shell: |
+    set -euo pipefail
+    for unit in weisssrv-openssh-rollback.service weisssrv-openssh-rollback-run.service \
+      weisssrv-openssh-install.service; do
+      case "$(systemctl show -p ActiveState --value "$unit")" in
+        activating | deactivating | reloading) echo "$unit" ;;
+      esac
+    done
+    lock=/run/lock/weisssrv-openssh-rollback
+    if [ -e "$lock" ] && ! flock -n "$lock" true; then
+      echo "$lock"
+    fi
+  args:
+    executable: /bin/bash
+  register: _base_openssh_running
+  changed_when: false
+
+- name: Note where the OpenSSH package step starts
+  ansible.builtin.set_fact:
+    _base_openssh_version_now: "{{ _base_openssh_installed.stdout | trim }}"
+    _base_openssh_armed: >-
+      {{ _base_openssh_timers.results | selectattr('stdout', 'equalto', 'enabled')
+         | map(attribute='item') | list }}
+    _base_openssh_present: >-
+      {{ _base_openssh_paths.results | selectattr('stat.exists')
+         | map(attribute='item') | list }}
+    _base_openssh_busy: "{{ _base_openssh_running.stdout_lines }}"
+    _base_openssh_distro_version: >-
+      {{ (_base_openssh_target.content | default('') | b64decode).splitlines()
+         | select('match', '^version=') | map('regex_replace', '^version=', '')
+         | first | default('') }}
+    _base_openssh_debs: /var/lib/weisssrv/openssh-debs
+    base_openssh_package_pending_cancel: false
+
+# Steps 1 to 3: save both package sets, install the rollback script, arm the
+# revert timer, install from the saved files. The timer stays armed: only the
+# attended run's brand-new login cancels it, then this step runs again.
+- name: Save both package sets, arm the revert timer and install the backport
+  when:
+    - base_openssh_package_state == 'backports'
+    - _base_openssh_version_now != base_openssh_backport_version
+  block:
+    - name: Refuse the install over a backport, with a revert armed or a package hook
+      ansible.builtin.assert:
+        that:
+          - "'~bpo' not in _base_openssh_version_now"
+          - _base_openssh_armed | length == 0
+          - _base_openssh_busy | length == 0
+          - not _base_openssh_rollback_paths.results[2].stat.exists
+          - "'/usr/sbin/policy-rc.d' not in _base_openssh_present"
+        fail_msg: >-
+          The install starts only from the distribution's OpenSSH (installed:
+          {{ _base_openssh_version_now }}), with no revert timer armed (armed:
+          {{ _base_openssh_armed | join(', ') | default('none', true) }}), no
+          package rollback or install running (running:
+          {{ _base_openssh_busy | join(', ') | default('none', true) }}), no
+          rollback since the last one was accepted (rollback started:
+          {{ _base_openssh_rollback_paths.results[2].stat.exists | ternary('yes; the distro state accepts it', 'no') }})
+          and without /usr/sbin/policy-rc.d, which would stop the package
+          scripts restarting sshd. Nothing was changed.
+        quiet: true
+
+    - name: Create the directory for the saved OpenSSH packages
+      ansible.builtin.file:
+        path: "{{ _base_openssh_debs }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Install the apt simulation and download tool
+      ansible.builtin.copy:
+        src: weisssrv-apt-sim.sh
+        dest: /usr/local/sbin/weisssrv-apt-sim
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create a directory for the candidate apt files
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: openssh-candidate
+      register: _base_openssh_candidate
+
+    - name: Simulate the install and save both package sets
+      block:
+        - name: Render the candidate backports source
+          ansible.builtin.template:
+            src: weisssrv-openssh-backports.sources.j2
+            dest: "{{ _base_openssh_candidate.path }}/backports.sources"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Render the candidate apt preferences
+          ansible.builtin.template:
+            src: weisssrv-openssh.pref.j2
+            dest: "{{ _base_openssh_candidate.path }}/preferences"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Simulate the install and download the backport and the installed packages
+          ansible.builtin.command:
+            argv:
+              - /usr/local/sbin/weisssrv-apt-sim
+              - -v
+              - "{{ base_openssh_backport_version }}"
+              - -p
+              - "{{ base_openssh_packages | join(' ') }}"
+              - -d
+              - "{{ _base_openssh_debs }}"
+              - -s
+              - "{{ _base_openssh_candidate.path }}/backports.sources"
+              - -r
+              - "{{ _base_openssh_candidate.path }}/preferences"
+          register: base_openssh_package_simulation
+          changed_when: true
+      always:
+        - name: Remove the candidate apt files
+          ansible.builtin.file:
+            path: "{{ _base_openssh_candidate.path }}"
+            state: absent
+
+    - name: Install the OpenSSH rollback script
+      ansible.builtin.copy:
+        src: weisssrv-openssh-rollback.sh
+        dest: /usr/local/sbin/weisssrv-openssh-rollback
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Record the distribution version and listener the rollback returns to
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/weisssrv-openssh-rollback, --record]
+      changed_when: true
+
+    - name: Read the checksums of both saved package sets
+      ansible.builtin.slurp:
+        src: "{{ _base_openssh_debs }}/{{ item | replace(':', '_') | replace('~', '-') }}/SHA256SUMS"
+      loop:
+        - "{{ base_openssh_backport_version }}"
+        - "{{ _base_openssh_version_now }}"
+      register: _base_openssh_sums
+
+    - name: Expose the saved package checksums to the attended run
+      ansible.builtin.set_fact:
+        base_openssh_package_saved: >-
+          {{ dict(_base_openssh_sums.results | map(attribute='item')
+             | zip(_base_openssh_sums.results | map(attribute='content') | map('b64decode'))) }}
+
+    - name: Install the package revert units
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - weisssrv-openssh-rollback.service
+        - weisssrv-openssh-rollback.timer
+
+    - name: Arm the package revert timer
+      ansible.builtin.systemd:
+        name: weisssrv-openssh-rollback.timer
+        daemon_reload: true
+        enabled: true
+        state: restarted
+
+    - name: Confirm the package revert timer is armed
+      ansible.builtin.command:
+        argv: [systemctl, is-enabled, weisssrv-openssh-rollback.timer]
+      register: _base_openssh_timer_armed
+      changed_when: false
+      failed_when: _base_openssh_timer_armed.stdout | trim != 'enabled'
+
+    - name: Read the listener's invocation before the install
+      ansible.builtin.command:
+        argv: [systemctl, show, -p, InvocationID, --value, ssh.service]
+      register: _base_openssh_listener_before
+      changed_when: false
+
+    # The install and the rollback run on the host as transient units, so a
+    # dropped session can stop neither halfway; the timer stays armed for both.
+    - name: Install the backport and confirm the listener restarted
+      block:
+        - name: Create an empty apt source directory for the install
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: no-sources
+          register: _base_openssh_no_sources
+
+        - name: Start the install of the saved backport packages as its own unit on this host
+          ansible.builtin.shell: |
+            set -euo pipefail
+            unit=weisssrv-openssh-install.service
+            if [ "$(systemctl show -p ActiveState --value "$unit")" = activating ]; then
+              echo "$unit is still running" >&2
+              exit 1
+            fi
+            systemctl stop "$unit" 2>/dev/null || true
+            systemctl reset-failed "$unit" 2>/dev/null || true
+            systemd-run --unit=weisssrv-openssh-install --no-block \
+              --property=Type=oneshot --remain-after-exit \
+              --setenv=DEBIAN_FRONTEND=noninteractive \
+              apt-get install -y -o DPkg::Lock::Timeout=120 \
+              -o Dir::Etc::SourceList=/dev/null \
+              -o Dir::Etc::SourceParts={{ _base_openssh_no_sources.path | quote }} \
+              -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+              {{ (_base_openssh_debs ~ '/' ~ (base_openssh_backport_version | replace(':', '_') | replace('~', '-'))) | quote }}/*.deb
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Wait for the install unit to finish
+          ansible.builtin.command:
+            argv: [systemctl, show, -p, ActiveState, --value, weisssrv-openssh-install.service]
+          register: _base_openssh_install_state
+          until: _base_openssh_install_state.stdout | trim in ['active', 'failed']
+          retries: 120
+          delay: 5
+          changed_when: false
+
+        - name: Read the install unit's result and log
+          ansible.builtin.shell: |
+            set -euo pipefail
+            unit=weisssrv-openssh-install.service
+            systemctl show -p Result --value "$unit"
+            id="$(systemctl show -p InvocationID --value "$unit")"
+            journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" | tail -n 20 || true
+          args:
+            executable: /bin/bash
+          register: _base_openssh_install_result
+          changed_when: false
+
+        - name: Read the installed openssh-server version after the install
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, "-f=${Version}", openssh-server]
+          register: _base_openssh_installed_after
+          changed_when: false
+
+        - name: Read the listener after the install
+          ansible.builtin.command:
+            argv: [systemctl, show, -p, ActiveState, -p, InvocationID, ssh.service]
+          register: _base_openssh_listener_after
+          changed_when: false
+
+        - name: Confirm the backport is installed and the listener restarted
+          ansible.builtin.assert:
+            that:
+              - _base_openssh_install_result.stdout_lines | first | default('') == 'success'
+              - _base_openssh_installed_after.stdout | trim == base_openssh_backport_version
+              - "'ActiveState=active' in _base_openssh_listener_after.stdout_lines"
+              - >-
+                ('InvocationID=' ~ (_base_openssh_listener_before.stdout | trim))
+                not in _base_openssh_listener_after.stdout_lines
+            fail_msg: >-
+              The install unit ended with
+              {{ _base_openssh_install_result.stdout_lines | first | default('no result') }}
+              ({{ _base_openssh_install_result.stdout_lines[1:] | join(' / ') }}),
+              openssh-server is {{ _base_openssh_installed_after.stdout | trim }}
+              and ssh.service reads
+              {{ _base_openssh_listener_after.stdout_lines | join(', ') }}: the
+              install failed or the package scripts did not restart the listener.
+            quiet: true
+      rescue:
+        - name: Roll back at once as its own unit on this host
+          ansible.builtin.shell: |
+            set -euo pipefail
+            for unit in weisssrv-openssh-install.service weisssrv-openssh-rollback-run.service; do
+              if [ "$(systemctl show -p ActiveState --value "$unit")" = activating ]; then
+                echo "$unit is still running; the package revert timer stays armed" >&2
+                exit 1
+              fi
+            done
+            unit=weisssrv-openssh-rollback-run.service
+            systemctl stop "$unit" 2>/dev/null || true
+            systemctl reset-failed "$unit" 2>/dev/null || true
+            systemd-run --unit=weisssrv-openssh-rollback-run --no-block \
+              --property=Type=oneshot --remain-after-exit \
+              /usr/local/sbin/weisssrv-openssh-rollback
+          args:
+            executable: /bin/bash
+          register: _base_openssh_rollback_start
+          changed_when: _base_openssh_rollback_start.rc == 0
+          failed_when: false
+
+        # Running out of retries marks the task failed even with failed_when:
+        # false; ignore_errors lets the run still report the unit's state.
+        - name: Wait for the rollback unit to finish
+          ansible.builtin.command:
+            argv: [systemctl, show, -p, ActiveState, --value, weisssrv-openssh-rollback-run.service]
+          register: _base_openssh_rollback_state
+          until: _base_openssh_rollback_state.stdout | trim in ['active', 'failed']
+          retries: 120
+          delay: 5
+          changed_when: false
+          failed_when: false
+          ignore_errors: true
+          when: _base_openssh_rollback_start.rc == 0
+
+        - name: Read the rollback unit's result and log
+          ansible.builtin.shell: |
+            set -euo pipefail
+            unit=weisssrv-openssh-rollback-run.service
+            systemctl show -p Result --value "$unit"
+            id="$(systemctl show -p InvocationID --value "$unit")"
+            journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" || true
+          args:
+            executable: /bin/bash
+          register: _base_openssh_rollback
+          changed_when: false
+          failed_when: false
+          when: _base_openssh_rollback_start.rc == 0
+
+        - name: Stop the run with the rollback's result
+          ansible.builtin.fail:
+            msg: >-
+              The backport install or its listener check failed
+              ({{ ansible_failed_result.msg | default('') }}); the rollback
+              {{ ('unit ended with ' ~ (_base_openssh_rollback.stdout_lines | default([]) | first | default('no result'))
+                  ~ ': ' ~ (_base_openssh_rollback.stdout_lines | default([]))[1:] | join(' / '))
+                 if _base_openssh_rollback_start.rc == 0
+                 else 'did not start: ' ~ _base_openssh_rollback_start.stderr }}
+      always:
+        - name: Remove the empty apt source directory
+          ansible.builtin.file:
+            path: "{{ _base_openssh_no_sources.path }}"
+            state: absent
+          when: _base_openssh_no_sources.path is defined
+
+    - name: Leave the revert timer to the attended run's brand-new login
+      ansible.builtin.set_fact:
+        base_openssh_package_pending_cancel: true
+
+- name: Find the saved openssh-server package of the recorded version
+  ansible.builtin.find:
+    paths: "{{ _base_openssh_debs }}/{{ _base_openssh_distro_version | replace(':', '_') | replace('~', '-') }}"
+    patterns: openssh-server_*.deb
+  register: _base_openssh_saved_server
+  when:
+    - base_openssh_package_state == 'backports'
+    - _base_openssh_version_now == base_openssh_backport_version
+    - _base_openssh_distro_version | length > 0
+
+# The revert timer disables itself when it fires, so a rollback that started
+# leaves its mark and its lock instead.
+- name: Refuse to pin the backport while its revert timer is armed
+  vars:
+    _base_openssh_pin_blocker: >-
+      {{ (_base_openssh_armed | join(', ') ~ ' is armed: cancel it through a brand-new login (stop,'
+          ~ ' disable, daemon-reload)') if _base_openssh_armed
+         else ('a package rollback or install is running (' ~ _base_openssh_busy | join(', ') ~ ')')
+         if _base_openssh_busy
+         else ('the package revert fired: a rollback started after the target was recorded; read'
+               ~ ' its journal, and run the distro state, which accepts it, before starting again') }}
+  ansible.builtin.assert:
+    that:
+      - _base_openssh_armed | length == 0
+      - _base_openssh_busy | length == 0
+      - not _base_openssh_rollback_paths.results[2].stat.exists
+    fail_msg: >-
+      {{ _base_openssh_pin_blocker }}. The hold and the apt files are written
+      only after that. Nothing was changed.
+    quiet: true
+  when:
+    - base_openssh_package_state == 'backports'
+    - _base_openssh_version_now == base_openssh_backport_version
+
+- name: Refuse to pin a backport this step did not install
+  ansible.builtin.assert:
+    that:
+      - _base_openssh_rollback_paths.results[0].stat.exists
+      - _base_openssh_rollback_paths.results[1].stat.exists
+      - _base_openssh_saved_server.matched | default(0) > 0
+    fail_msg: >-
+      openssh-server {{ _base_openssh_version_now }} has no rollback this step
+      set up: /usr/local/sbin/weisssrv-openssh-rollback, its recorded target or
+      the saved openssh-server package of the version it records
+      ({{ _base_openssh_distro_version | default('none', true) }}) is missing,
+      and a held, pinned backport would have no way back. Nothing was changed.
+    quiet: true
+  when:
+    - base_openssh_package_state == 'backports'
+    - _base_openssh_version_now == base_openssh_backport_version
+
+# Steps 4 and 5, in this order: the hold, then the preferences, then the
+# source. A failure removes both apt files, so no host keeps the source and
+# the preferences without the held package.
+- name: Hold the backport, then write its preferences and its source
+  when:
+    - base_openssh_package_state == 'backports'
+    - _base_openssh_version_now == base_openssh_backport_version
+  block:
+    - name: Hold the OpenSSH packages
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: "{{ base_openssh_packages }}"
+
+    - name: Write the OpenSSH apt preferences
+      ansible.builtin.template:
+        src: weisssrv-openssh.pref.j2
+        dest: /etc/apt/preferences.d/weisssrv-openssh
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Write the backports source
+      ansible.builtin.template:
+        src: weisssrv-openssh-backports.sources.j2
+        dest: /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+        owner: root
+        group: root
+        mode: "0644"
+  rescue:
+    - name: Remove the apt preferences and the source after a failed write
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/preferences.d/weisssrv-openssh
+        - /etc/apt/sources.list.d/weisssrv-openssh-backports.sources
+
+    - name: Stop the run after removing the apt files
+      ansible.builtin.fail:
+        msg: >-
+          The hold or an apt file write failed
+          ({{ ansible_failed_result.msg | default('') }}); the preferences and
+          the source are removed and the backport stays installed.
+
+# Steps 2 to 5 of the rollback run on the host as one transient unit, so a
+# dropped session cannot stop them halfway. Step 1 (the drop-in removal and
+# restart) is the attended run's, under the sshd revert.
+- name: Return OpenSSH to the saved distribution packages
+  when: base_openssh_package_state == 'distro'
+  block:
+    - name: Refuse the rollback before step 1, with an sshd revert armed, or with nothing saved
+      ansible.builtin.assert:
+        that:
+          - "'weisssrv-ssh-revert.timer' not in _base_openssh_armed"
+          - "'/etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf' not in _base_openssh_present"
+          - _base_openssh_rollback_paths.results[0].stat.exists
+          - _base_openssh_rollback_paths.results[1].stat.exists
+        fail_msg: >-
+          The package rollback starts only after step 1 removed
+          20-weisssrv-pqsig.conf under the sshd revert, with
+          weisssrv-ssh-revert.timer not armed, and with the rollback script and
+          its recorded target on the host. Nothing was changed.
+        quiet: true
+
+    - name: Read the OpenSSH holds
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      register: _base_openssh_holds
+      changed_when: false
+
+    # Any distribution build counts, so a security update made after the
+    # rollback is never replaced by the older saved one.
+    - name: Note whether the host is already back on a distribution version
+      ansible.builtin.set_fact:
+        _base_openssh_rollback_done: >-
+          {{ '~bpo' not in _base_openssh_version_now
+             and not _base_openssh_rollback_paths.results[3].stat.exists
+             and not _base_openssh_rollback_paths.results[4].stat.exists
+             and _base_openssh_holds.stdout_lines
+                 | select('match', '^openssh-(client|server|sftp-server|common)(:|$)')
+                 | list | length == 0 }}
+
+    - name: Start the package rollback as its own unit on this host
+      ansible.builtin.shell: |
+        set -euo pipefail
+        unit=weisssrv-openssh-rollback-run.service
+        if [ "$(systemctl show -p ActiveState --value "$unit")" = activating ]; then
+          echo "$unit is still running" >&2
+          exit 1
+        fi
+        systemctl stop "$unit" 2>/dev/null || true
+        systemctl reset-failed "$unit" 2>/dev/null || true
+        systemd-run --unit=weisssrv-openssh-rollback-run --no-block \
+          --property=Type=oneshot --remain-after-exit \
+          /usr/local/sbin/weisssrv-openssh-rollback --packages-only
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when: not (_base_openssh_rollback_done | bool)
+
+    - name: Wait for the package rollback unit to finish
+      ansible.builtin.command:
+        argv: [systemctl, show, -p, ActiveState, --value, weisssrv-openssh-rollback-run.service]
+      register: _base_openssh_run_state
+      until: _base_openssh_run_state.stdout | trim in ['active', 'failed']
+      retries: 120
+      delay: 5
+      changed_when: false
+      when: not (_base_openssh_rollback_done | bool)
+
+    - name: Read the package rollback unit's result and log
+      ansible.builtin.shell: |
+        set -euo pipefail
+        unit=weisssrv-openssh-rollback-run.service
+        systemctl show -p Result --value "$unit"
+        id="$(systemctl show -p InvocationID --value "$unit")"
+        journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" || true
+      args:
+        executable: /bin/bash
+      register: _base_openssh_run_result
+      changed_when: false
+      when: not (_base_openssh_rollback_done | bool)
+
+    - name: Confirm the package rollback finished cleanly
+      ansible.builtin.assert:
+        that:
+          - _base_openssh_run_result.stdout_lines | first | default('') == 'success'
+        fail_msg: >-
+          The package rollback unit ended with
+          {{ _base_openssh_run_result.stdout_lines | first | default('no result') }}:
+          {{ _base_openssh_run_result.stdout_lines[1:] | join(' / ') }}
+        quiet: true
+      when: not (_base_openssh_rollback_done | bool)
+
+    # The host is on a distribution version: this run accepts any rollback that
+    # happened, so the backports state may start again.
+    - name: Clear the rollback start mark
+      ansible.builtin.file:
+        path: "{{ _base_openssh_debs }}/rollback-started"
+        state: absent

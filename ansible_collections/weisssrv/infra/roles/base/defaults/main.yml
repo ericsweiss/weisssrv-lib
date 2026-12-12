@@ -112,3 +112,28 @@ base_skip_ssh_config: false          # sshd hardening drop-in
 base_skip_dns_config: false          # /etc/resolv.conf management
 base_skip_timezone_config: false     # timezone
 base_skip_sudoers_validation: false  # `visudo -cf` on the admin sudoers file
+
+# Attended entry points, reached only through tasks_from; the main flow reads
+# none of these, and each refuses to act unless base_attended_apply is true and
+# the host is in base_attended_hosts. README: Attended steps.
+base_attended_apply: false
+base_attended_hosts: []
+
+# OpenSSH package step (tasks_from: openssh-package): the state and the
+# approved backport version come from the attended run, never from inventory.
+base_openssh_package_state: ""
+base_openssh_backport_version: ""
+base_openssh_packages:
+  - openssh-client
+  - openssh-server
+  - openssh-sftp-server
+  - openssh-common
+base_openssh_backports_uri: http://deb.debian.org/debian
+base_openssh_backports_suite: "{{ ansible_facts['distribution_release'] }}-backports"
+base_openssh_backports_keyring: /usr/share/keyrings/debian-archive-keyring.gpg
+base_openssh_package_revert_seconds: 600
+
+# cloud-init host key guard (tasks_from: ssh-host-key-guard): the Proxmox node
+# that holds the guest, by inventory name, and the guest's VM id.
+base_ssh_host_key_guard_node: ""
+base_ssh_host_key_guard_vmid: ""
