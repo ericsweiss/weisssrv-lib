@@ -1,0 +1,16 @@
+---
+# The rclone probe runs under --check and the .deb install waits for a real run;
+# a normal run is unchanged: P1 holds and P2 differs only in these two keys.
+role: restic_offsite
+base_ref: v0.30.2
+allow:
+- subject: main flow
+  lines:
+  - '-    {"ansible.builtin.command": "dpkg-query -W -f ''${Version}'' rclone", "changed_when": false, "failed_when": false, "file": "tasks/main.yml", "name": "Probe the installed rclone package version", "register": "restic_offsite_rclone_probe"}'
+  - '+    {"ansible.builtin.command": "dpkg-query -W -f ''${Version}'' rclone", "changed_when": false, "check_mode": false, "failed_when": false, "file": "tasks/main.yml", "name": "Probe the installed rclone package version", "register": "restic_offsite_rclone_probe"}'
+  reason: 'Intended: the rclone probe gains check_mode: false. dpkg-query only reads dpkg''s status database, so a normal run does the same; under --check the pin decision sees the installed version instead of a skip.'
+- subject: main flow
+  lines:
+  - '-        {"ansible.builtin.apt": {"deb": "/var/tmp/{{ restic_offsite_rclone_deb_name }}"}, "file": "tasks/main.yml", "name": "Install the downloaded rclone deb"}'
+  - '+        {"ansible.builtin.apt": {"deb": "/var/tmp/{{ restic_offsite_rclone_deb_name }}"}, "file": "tasks/main.yml", "name": "Install the downloaded rclone deb", "when": "not ansible_check_mode"}'
+  reason: 'Intended: the .deb install gains when: not ansible_check_mode, which is true in a normal run, so the install runs as before; under --check get_url fetches nothing, its reported change is the pending install, and installing the absent file is skipped.'

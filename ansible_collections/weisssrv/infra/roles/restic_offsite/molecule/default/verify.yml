@@ -646,3 +646,39 @@
     - name: Assert restic-offsite metric-preservation behavior (executed, not grepped)
       ansible.builtin.script: files/restic-offsite-metrics-behavior.sh
       changed_when: false
+
+# A dry run in both rclone states: the version probe must run under --check, or
+# a host at the pin plans a download and fails installing a .deb never fetched.
+# The check_mode keyword leaves ansible_check_mode false, so this nests --check.
+- name: Verify the role completes under ansible-playbook --check
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Check mode | run check-mode.yml with --check on this inventory
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-m', 'ansible', 'playbook', '--check']
+                  + (ansible_inventory_sources | map('regex_replace', '^', '--inventory=') | list)
+                  + [playbook_dir ~ '/check-mode.yml'] }}"
+      # Plain text: junit stores this output, and colour escapes are not XML.
+      environment:
+        ANSIBLE_FORCE_COLOR: "false"
+        ANSIBLE_NOCOLOR: "true"
+      delegate_to: localhost
+      run_once: true
+      register: restic_offsite_check_run
+      changed_when: false
+      failed_when: false
+
+    - name: Verify the dry run at and off the rclone pin completes
+      ansible.builtin.assert:
+        that:
+          - restic_offsite_check_run.rc == 0
+          # A play that matches no host also exits 0: require each inner pass.
+          - "'at the pin a dry run reads rclone and plans no install' in restic_offsite_check_run.stdout"
+          - "'check mode reports a pending rclone install and changes nothing' in restic_offsite_check_run.stdout"
+        fail_msg: >-
+          ansible-playbook --check of check-mode.yml exited
+          {{ restic_offsite_check_run.rc }}, or an inner assert did not pass:
+          {{ (restic_offsite_check_run.stdout_lines[-12:]
+              + restic_offsite_check_run.stderr_lines[-8:]) | join(' | ') }}
+        success_msg: "the role's dry run at and off the rclone pin completes"

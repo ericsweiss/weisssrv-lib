@@ -118,7 +118,9 @@ role also owns two host sysctls that travel with that tuning: a sticky
     netplan, systemd-networkd or NetworkManager pins the leg there instead.
   - The named interface must be a slave of the active-backup bond: the stanza's
     `bond-slaves` list, and the live bond where the host has bonding. Both are
-    read before either line is written, so a bad name persists nothing.
+    read before either line is written, so a bad name persists nothing. The
+    read changes nothing and runs under `--check` too, so a dry run checks the
+    name the same way.
 
 - `nic_tuning_disable_ipv6` (default `[]`) — list of interfaces to fully disable
   IPv6 on, removing their `fe80::` link-local. Use where an interface's UNTAGGED

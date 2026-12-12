@@ -1,0 +1,68 @@
+---
+# verify.yml runs this with `ansible-playbook --check`: only that flag sets
+# ansible_check_mode, so this is the dry run a site playbook gets.
+- name: Check mode
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Check mode | read the interfaces file before the dry run
+      ansible.builtin.slurp:
+        src: /etc/network/interfaces
+      register: nic_tuning_check_before
+
+    - name: Check mode | run the whole role with nic1 pinned
+      ansible.builtin.include_role:
+        name: weisssrv.infra.nic_tuning
+      vars:
+        nic_tuning_bond_primary: nic1
+
+    - name: Check mode | read the interfaces file after the dry run
+      ansible.builtin.slurp:
+        src: /etc/network/interfaces
+      register: nic_tuning_check_after
+
+    - name: Verify check mode read the bond membership and wrote nothing
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode
+          - nic_tuning_bond_primary_members is not skipped
+          - nic_tuning_bond_primary_members.stdout is match('^OK')
+          - nic_tuning_check_after.content == nic_tuning_check_before.content
+        fail_msg: >-
+          Under --check the bond membership read was skipped or did not answer
+          OK for nic1 ({{ nic_tuning_bond_primary_members.stdout | default('no output') }}),
+          or the dry run changed /etc/network/interfaces.
+        success_msg: "check mode reads the bond membership and writes nothing"
+
+    # A dry run must refuse a leg the bond does not enslave, from the read: a
+    # skipped read leaves empty output, which fails the assert without MISMATCH.
+    - name: Check mode | a primary the bond does not enslave must fail
+      block:
+        - name: Check mode | drive the pin with a leg the bond has no slave for
+          ansible.builtin.include_role:
+            name: weisssrv.infra.nic_tuning
+            tasks_from: bond-primary.yml
+          vars:
+            nic_tuning_bond_primary: nic9
+
+        - name: Check mode | the unenslaved primary did NOT fail
+          ansible.builtin.set_fact:
+            nic_tuning_check_unenslaved_rejected: false
+      rescue:
+        - name: Check mode | record that the membership assert refused the primary
+          ansible.builtin.set_fact:
+            nic_tuning_check_unenslaved_rejected: true
+          when: >-
+            ansible_failed_task.name ==
+            'Assert the bond primary is a slave of the active-backup bond'
+
+    - name: Verify check mode refused the unenslaved primary from its read
+      ansible.builtin.assert:
+        that:
+          - nic_tuning_check_unenslaved_rejected | default(false)
+          - nic_tuning_bond_primary_members.stdout is match('^MISMATCH')
+        fail_msg: >-
+          Under --check bond-primary.yml accepted nic9, which the bond does not
+          enslave, or refused it without reading the membership
+          ({{ nic_tuning_bond_primary_members.stdout | default('no output') }}).
+        success_msg: "a dry run refuses a primary the bond does not enslave"
