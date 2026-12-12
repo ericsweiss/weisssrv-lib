@@ -588,17 +588,22 @@ def libcrypto_export(version: str) -> bytes:
 
 class FakeDocker:
     """The docker CLI as run_case drives it. Each `exec` appends a real listener
-    trace for that cell to the listener's trace file, as the listener would."""
+    trace for that cell to the listener's trace file, as the listener would; a
+    timed-out one keeps retrying, as docker leaves it, until its container stops."""
 
     def __init__(self, state: dict, cells: dict, digests=(DIGEST,), image_env=(),
-                 tamper=False):
+                 tamper=False, timeouts=()):
         self.state, self.cells, self.tamper = state, cells, tamper
         self.digests, self.image_env = ["img@" + d for d in digests], list(image_env)
+        self.timeouts, self.running = set(timeouts), []
         self.staged = None
-        self.execs = []
+        self.execs, self.calls = [], []
 
     def __call__(self, *args, check=True, timeout=900, stdin=None):
+        self.calls.append(args)
         out, code = b"", 0
+        if args[0] in ("restart", "stop", "kill", "rm"):
+            self.running = []
         if args[:2] == ("image", "inspect") and "--format" in args:
             fmt = args[args.index("--format") + 1]
             out = json.dumps(self.digests if "RepoDigests" in fmt else self.image_env).encode()
@@ -631,10 +636,18 @@ class FakeDocker:
         listener = next(n for n, i in self.state["listeners"].items() if i["port"] == port)
         kind = "selftest-missing" if env["OPENSSL_CONF"].endswith(".selftest-absent.cnf") else "profile"
         fixture, code = self.cells[(kind, listener)]
+        for late, late_fixture in self.running:
+            self.connect(late, late_fixture)
+        self.execs.append((kind, listener, env))
+        if (kind, listener) in self.timeouts:
+            self.running.append((listener, fixture))
+            raise subprocess.TimeoutExpired(["docker", *args], probe.RUN_TIMEOUT_SECONDS)
+        self.connect(listener, fixture)
+        return code
+
+    def connect(self, listener: str, fixture: str) -> None:
         with open(self.state["listeners"][listener]["trace"], "a") as trace:
             trace.write((FIXTURES / fixture).read_text())
-        self.execs.append((kind, listener, env))
-        return code
 
 
 @pytest.fixture
@@ -654,7 +667,7 @@ def smoke(tmp_path, profiles, monkeypatch):
     (workdir / "listeners.json").write_text(json.dumps(state))
     monkeypatch.setattr(probe.time, "sleep", lambda _seconds: None)
 
-    def run(case: str, export_version="3.5.10", **fake_args):
+    def run(case: str, export_version="3.5.10", extra=(), **fake_args):
         fake = FakeDocker(state, fake_args.pop("cells", STRICT_CELLS), **fake_args)
         monkeypatch.setattr(probe, "docker", fake)
 
@@ -671,7 +684,7 @@ def smoke(tmp_path, profiles, monkeypatch):
         cases.write_text("schema: 1\ncases:\n  - " + case + "\n")
         report = tmp_path / "report.json"
         rc = probe.main(["smoke", "--workdir", str(workdir), "--cases", str(cases),
-                         "--profiles", str(profiles), "--report", str(report)])
+                         "--profiles", str(profiles), "--report", str(report), *extra])
         return rc, json.loads(report.read_text()) if report.exists() else None, fake
 
     return run
@@ -711,9 +724,43 @@ class TestASmokeRun:
         rc, report, _fake = smoke(STRICT_CASE, digests=("sha256:" + "b" * 64,))
         assert rc == 1 and checks_of(report)["digest"] == "fail"
 
+    def test_a_wrong_repo_digest_stops_the_case_before_its_image_runs(self, smoke):
+        """The digest is the image's integrity check: an image that fails it is
+        never created, started or executed."""
+        rc, report, fake = smoke(STRICT_CASE, digests=("sha256:" + "b" * 64,))
+        assert rc == 1 and checks_of(report) == {"digest": "fail"}
+        assert report["cases"][0]["runs"] == [] and fake.execs == []
+        assert [call for call in fake.calls if call[0] in ("create", "start", "exec", "run")] == []
+
+    def test_a_timed_out_client_cannot_reach_a_later_run(self, smoke):
+        """Killing the docker CLI leaves its client running in the container; one
+        still retrying at C must not land in the self-test's slice there."""
+        rc, report, _fake = smoke(STRICT_CASE, timeouts={("profile", "C")})
+        assert rc == 2 and report["result"] == "harness-error"
+        runs = {(run["kind"], run["listener"]): run for run in report["cases"][0]["runs"]}
+        assert runs[("profile", "C")]["verdict"] == "harness-error"
+        selftest = runs[("selftest-missing", "C")]
+        assert len(probe.parse_trace(Path(selftest["trace"]).read_text())) == 1
+        assert selftest["observed"]["offered_groups"] == seen_from(
+            "selftest-C-default.trace")["offered_groups"]
+
     def test_a_census_that_differs_from_the_declared_copies_fails_the_job(self, smoke):
         rc, report, _fake = smoke(STRICT_CASE, export_version="3.5.7")
         assert rc == 1 and checks_of(report)["census"] == "fail"
+
+
+class TestTheOnlySelection:
+    """`--only` narrows a run to named cases; a name the cases file lacks is a
+    typo, so it stops the job instead of leaving a case, or every case, out."""
+
+    @pytest.mark.parametrize("only", [["typo"], ["c", "typo"], []])
+    def test_an_unknown_or_empty_selection_stops_the_job(self, smoke, only):
+        rc, report, fake = smoke(STRICT_CASE, extra=["--only", *only])
+        assert (rc, report, fake.calls) == (2, None, [])
+
+    def test_a_known_id_runs_that_case(self, smoke):
+        rc, report, _fake = smoke(STRICT_CASE, extra=["--only", "c"])
+        assert rc == 0 and [case["id"] for case in report["cases"]] == ["c"]
 
 
 class TestNodeOptionsJoinTheImagesOwn:

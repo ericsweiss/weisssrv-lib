@@ -648,6 +648,8 @@ def run_case(case: Case, state: dict, stage: Path, sums: dict, network: str, pul
         ok = case.digest in found
         report["checks"].append({"check": "digest", "verdict": "pass" if ok else "fail",
                                  "reason": "pulled %s, expected %s" % (",".join(found) or "no repo digest", case.digest)})
+        if not ok:
+            return report
     own = image_env(case.image)
     report["env"] = case_env(case, own)
     name = prefix + case.id
@@ -708,6 +710,9 @@ def one_run(case: Case, container: str, state: dict, listener: str, kind: str, c
         output = (proc.stdout + proc.stderr).decode(errors="replace")[-2000:]
     except subprocess.TimeoutExpired:
         timed_out = True
+        # Killing the CLI leaves the client running in the container; a restart
+        # ends every process there, so it cannot reach a later run's listener.
+        docker("restart", "--timeout", "0", container)
     time.sleep(0.3)  # the listener flushes its trace after the client has gone
     text = read_slice(trace, start)
     seen = observe(parse_trace(text), exit_code)
@@ -838,8 +843,12 @@ def cmd_smoke(args) -> int:
     if not profiles_dir.is_dir():
         raise OperatorError("profile directory %s does not exist" % profiles_dir)
     cases = load_cases(Path(args.cases).read_text(), profiles_dir)
-    if args.only:
-        cases = [case for case in cases if case.id in set(args.only)]
+    if args.only is not None:
+        unknown = sorted(set(args.only) - {case.id for case in cases})
+        if unknown or not args.only:
+            raise OperatorError("--only takes case ids of the cases file%s" % (
+                "; unknown: " + ", ".join(unknown) if unknown else ""))
+        cases = [case for case in cases if case.id in args.only]
     wait_for_docker()
     stage = workdir / "stage"
     sums = stage_tree(stage, profiles_dir, Path(state["anchor"]))

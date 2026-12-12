@@ -1038,7 +1038,9 @@ the heaviest scenarios run 8-11 minutes per attempt.
   is read from the listener's `-trace` of each connection, never from the
   client's own report: a client that sends no ClientHello (a missing module, a
   bad argument) fails a refusal cell instead of passing it, and a timeout is a
-  harness error, not a refusal.
+  harness error, not a refusal. A timed-out client's container is restarted at
+  once, since killing `docker exec` leaves the client running, so it cannot
+  reach a later run's listener.
 - **Self-test:** each case also runs once with `OPENSSL_CONF` pointing at a
   file that does not exist, and must then complete at C, which proves the
   harness sees a client that silently kept its defaults.
@@ -1048,7 +1050,8 @@ the heaviest scenarios run 8-11 minutes per attempt.
   BoringSSL), **user** (it links an image libcrypto) or **header** (a small ELF
   with a build-time string, such as CPython's `_hashlib` "OpenSSL 3.0.0"). A
   case's `openssl_copies` is compared with the copies found, and its `digest`
-  with the pulled image's repo digest.
+  with the pulled image's repo digest; a case whose digest differs fails and
+  stops there, before its container is created, so that image never runs.
 - **How it runs:** the job image is this library's `tls-probe` image
   (`docker/tls-probe/`), which starts the listeners on the job's loopback and
   runs each case in its own container in the DinD sidecar with

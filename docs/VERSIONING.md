@@ -292,7 +292,10 @@ entries of `ci/github/ci.example.yml`, and `sha512` / `TOOL_<NAME>_SHA512` in
 `scripts/ci-fetch-tools.py`. Each is checked when set and skipped when empty, so
 a consumer's jobs change only when it sets one. A new SHA-512 value is computed
 from the asset its sha256 already verifies, so it adds no new trust; the sha256
-stays as the second check.
+stays as the second check. The one exception is an env override of
+`ci-fetch-tools.py`: `TOOL_<NAME>_SHA256` or `TOOL_<NAME>_SHA512` replaces that
+tool's table pins whole, so a `TOOL_<NAME>_SHA512` set alone is checked alone;
+set both to keep both ([SCRIPTS.md](SCRIPTS.md#ci-fetch-toolspy)).
 
 ### Pins asserted across files
 
