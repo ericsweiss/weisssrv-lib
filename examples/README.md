@@ -22,6 +22,7 @@ point the script at it. Each script's config resolution is documented in
 | `comment-length.example.yml` | `check-comment-length.py` | `.comment-length.yml` |
 | `lib-ref-sites.example.yml` | `check-lib-pins.py` | `scripts/lib-ref-sites.yml` |
 | `crd-sources.example.yaml` | `check-crd-stage-order.py` | `scripts/crd-sources.yaml` |
+| `ca-certs.example.yaml` | `check-ca.py` | `pki/ca/certs.yaml` |
 
 The values in these files are illustrative placeholders, not a live
 configuration. `b2-bucket.example.json` and `unifi-settings.example.json` in

@@ -19,6 +19,7 @@ Example configs for every script live in [`../examples/`](../examples/).
 | [`b2-bucket-drift.py`](#b2-bucket-driftpy) | codified B2 bucket settings, drift check + supervised `--apply` | `b2-bucket.example.json` | neutral |
 | [`check-alertmanager-behaviour.py`](#check-alertmanager-behaviourpy-pyyaml-needs-amtool) | asserts what the Alertmanager config routes, inhibits and silences, across every declared rule corpus | `alertmanager-behaviour.example.yaml` | neutral |
 | [`check-backup-artifact-apps.py`](#check-backup-artifact-appspy-pyyaml) | pairs the backup-artifact app list with its alert rule, both ways | flags | neutral |
+| [`check-ca.py`](#check-capy-pyyaml-needs-openssl-35) | a private CA's list and certificates against its profiles: algorithms, lifetimes, name constraints, key usage, chains, consumer references, no private key; or the list-owned Secrets of a live cluster | `ca-certs.example.yaml` | neutral |
 | [`check-ci-include-job-names.py`](#check-ci-include-job-namespy-pyyaml) | an optional `needs:` naming a job no include creates | flags | gitlab-only |
 | [`check-cluster-invariants.py`](#check-cluster-invariantspy-pyyaml) | duplicate vmid / address, a host on a VIP, a host outside the LAN CIDR, an alert-rule `instance=` literal that is no inventory address | flags | neutral |
 | [`check-cnpg-clusters.py`](#check-cnpg-clusterspy-pyyaml) | a CloudNativePG Cluster with no WAL archiver, a short retention, no unsuspended ScheduledBackup (or none with the method its archiver needs), a one-instance PDB, a non-integer `instances`, or a Cluster or ObjectStore prunable by Flux | `--min-retention-days` | neutral |
@@ -3146,6 +3147,124 @@ scripts/check-include-contract.py --lib-path ../weisssrv-lib
 - **Exit codes:** 0 clean, 1 on a contract violation, 2 on an operator error —
   a missing `--ci-file` or included file, an unparseable file, a `project:`
   include with no library checkout, or nothing inspected.
+
+## Private CA
+
+### `check-ca.py` (PyYAML, needs OpenSSL 3.5)
+
+Holds a private certificate authority to its profiles: an SLH-DSA-SHAKE-256s
+root, ML-DSA-87 issuing CAs below it and ML-DSA-87 leaves below those. Every
+certificate and key is read and every chain verified by the `openssl` command
+line, 3.5 or later; the script parses no ASN.1 and computes no signature, and it
+never reads the clock (`verify -no_check_time`), so the same tree gives the
+same answer on any day.
+
+```
+scripts/check-ca.py --list pki/ca/certs.yaml --scan pki
+kubectl get secrets -A -o json | scripts/check-ca.py --list pki/ca/certs.yaml --secrets
+```
+
+- **The list** is site data, so `--list` is required. `version: 1`, then up to
+  four row sections; every row has an `id` (lower case, usable as a label
+  value) and an optional `description`. Paths in `cert:` and
+  `known_answer_keys:` are relative to the list's directory; `consumers:` paths
+  are relative to `--repo-root` (default: the current directory).
+  [`examples/ca-certs.example.yaml`](../examples/ca-certs.example.yaml) shows
+  each section.
+  - `cas:` — `profile` `root` or `issuing`, `issuer` (an issuing CA names its
+    root), `name_constraints` (`permitted_dns`, `excluded_dns`, `permitted_ip`,
+    `excluded_ip`; addresses as CIDR, `::/0` for all of IPv6).
+  - `leaves:` — `profile` `server` or `client`, `class` (below), `issuer` (an
+    issuing CA), `lifetime_days`, `dns` and `ip` (the subject alternative
+    names, exactly), `anchors` (the CAs its verifiers trust: the root, the
+    issuing CA, or both), `key_location` (`namespace/name` of a Secret, or an
+    absolute host path), `consumers`, `verifiers` (free text, not checked).
+  - `class` says who holds the key, which fixes the longest lifetime and where
+    the key may be: `cluster` (a Secret, 90 days), `node` (a host path, made on
+    the host, 90 days), `console` (a host path, a server leaf, 180 days),
+    `third-party` (a client leaf whose key another party holds: no
+    `key_location`, 365 days).
+  - `trust_files:` — `certs` (the CAs the file holds, nothing else),
+    `key_location`, `consumers`.
+  - `classical:` — certificates that stay outside the CA (a self-signed RSA or
+    P-384 interim); the one check is that none chains to a listed CA.
+  - `cert:` is the public certificate, PEM, one block and nothing else, that a
+    signing session issued; a row without one is not issued yet, so a list
+    written before the first key passes. Once a row has one, every CA above it
+    and every CA in its `anchors` needs one too.
+  - `consumers` are checked for the row's `key_location`, so a row with
+    consumers needs one.
+  - `known_answer_keys:` — throwaway SLH-DSA private keys a known-answer
+    self-test of the signing tool needs. One passes only while it is the key of
+    no certificate. The scanned tree holds text only, so keep the self-test's
+    message and expected signature as hex or base64.
+- **The profiles** (fixed, not configurable):
+
+  | Profile | Key | Signed with | Basic constraints | Key usage | Extended key usage | Lifetime |
+  |---|---|---|---|---|---|---|
+  | `root` | SLH-DSA-SHAKE-256s | SLH-DSA-SHAKE-256s | `CA:TRUE` | keyCertSign, cRLSign | none | 15 years |
+  | `issuing` | ML-DSA-87 | SLH-DSA-SHAKE-256s | `CA:TRUE, pathlen:0` | keyCertSign, cRLSign | serverAuth, clientAuth | 30 months, inside the root's |
+  | `server` | ML-DSA-87 | ML-DSA-87 | `CA:FALSE` | digitalSignature | serverAuth | the row's `lifetime_days` (at most its class's) plus one hour of backdating, ending 30 days before its issuing CA |
+  | `client` | ML-DSA-87 | ML-DSA-87 | `CA:FALSE` | digitalSignature | clientAuth | as `server` |
+
+  Basic constraints and key usage are critical and exact. A certificate carries
+  no extension beyond its profile's: basic constraints, key usage, name
+  constraints and the two key identifiers on the root, the same and extended
+  key usage on an issuing CA, and on a leaf basic constraints, key usage,
+  extended key usage, subject alternative name and the two key identifiers (so
+  no policy, no CRL or OCSP pointer, nothing private). A CA carries critical
+  name constraints equal to its row's, which must constrain DNS names and each
+  address family (IPv4 and IPv6 each closed by a permitted range of that family
+  or by excluding `0.0.0.0/0` or `::/0`). An issuing CA's permitted names sit
+  inside its root's, and it excludes everything its root excludes, for a client
+  that ignores its anchor's own constraints. The root is self-issued and
+  verifies by its own key. A leaf carries no name constraints, a subject and
+  authority key identifier, a serial of at least 15 bytes (a random 128-bit
+  serial is shorter 1 time in 65,536), and names inside both CAs' constraints;
+  a client leaf's subject CN is one of its row's DNS names, because mutual-TLS
+  servers match it. No two rows hold one public key. Any other key or signature
+  algorithm, a smaller ML-DSA or SLH-DSA parameter set included, is a finding:
+  there is no weaker fallback.
+- **The default run** reads every row's certificate and also walks the
+  `--scan` directories (repeatable; default: the list's directory). There a
+  finding is: a private key (PEM, unencrypted DER, or base64-encoded as a
+  Secret manifest's `data:` holds it); any binary file, since DER, encrypted
+  PKCS#8 or PKCS#12 would hide from these checks; a PEM block other than
+  CERTIFICATE, CERTIFICATE REQUEST (or NEW CERTIFICATE REQUEST) or PUBLIC KEY
+  (OpenSSL loads TRUSTED and X509 CERTIFICATE blocks from a CA file). Whether a certificate no row names is
+  under a listed CA is OpenSSL's answer (`verify -partial_chain`, every
+  certificate found offered as a link), and under one it is a finding unless it
+  is an ML-DSA-87 leaf that meets the profile and lifetime of a leaf row with
+  the same names (an earlier certificate a session committed). Chains are
+  verified with `openssl verify -x509_strict -no_check_time -check_ss_sig`,
+  each leaf against its `anchors` with the purpose of its profile;
+  `-partial_chain` only where an anchor is not the root. Each `consumers` file
+  must exist and name the row's Secret (or host path) as a whole word.
+- **`--secrets`** reads `kubectl get secrets -A -o json` on stdin and judges
+  every Secret labelled `pki.weisssrv.io/id`, and every Secret at a row's
+  `key_location`. A leaf Secret is list-owned when its label names that row, its
+  data holds PEM blocks only (CERTIFICATE and one private key), exactly one leaf
+  certificate (plus listed CA certificates), the leaf meets its profile and
+  row, chains to the row's anchors through a listed issuing CA, and the key
+  matches the certificate and is seed-only (the bytes equal OpenSSL's seed-only
+  encoding of it). A trust-file Secret is list-owned when it holds no key,
+  nothing but CERTIFICATE blocks, and exactly the row's CA certificates,
+  compared by SHA-512. Two Secrets holding one public key are both findings. A
+  row's Secret that is absent is a finding once the row is issued (a leaf with
+  a `cert:`, a trust file whose CAs all have one). `judge_secrets()` returns
+  the owned set, for a consumer's unmanaged-Secret gate to import. The finding
+  text never advises deleting a Secret: its consumer keeps the mounted copy
+  until the next pod start. `--status-command <text>` names the command that
+  shows what each consumer serves as the remedy's first step (default: none).
+- **Exit codes:** 0 clean, 1 on a finding, 2 on an operator error — a missing,
+  unreadable or malformed list (an unknown key, a dangling id or file, a bad
+  name, a class that does not fit its row), a certificate OpenSSL cannot read
+  (in a row's file, the scanned tree or a Secret, as is a Secret value that is
+  not base64), a row's file holding more than its one CERTIFICATE block, an
+  OpenSSL older than 3.5 (LibreSSL included), unreadable or empty stdin under
+  `--secrets`, and any unexpected exception. Exit 1 is the advisory code of
+  [`cluster-drift-plan`](INCLUDE-CONTRACT.md#civalidatecluster-drift-planyml),
+  so nothing that failed to inspect may exit 1.
 
 ## Object storage
 

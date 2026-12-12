@@ -43,6 +43,7 @@ vendorable:
   - scripts/b2-bucket-drift.py
   - scripts/check-alertmanager-behaviour.py
   - scripts/check-backup-artifact-apps.py
+  - scripts/check-ca.py
   # check-ci-include-job-names.py imports scripts/ci_yaml.py from its own
   # directory: vendor the pair, or the gate exits 2 on import.
   - scripts/check-ci-include-job-names.py
