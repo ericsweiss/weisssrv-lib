@@ -1,0 +1,150 @@
+spec:
+  inputs:
+    job_name:
+      default: tls-client-profile-smoke
+    stage:
+      default: test
+    image:
+      description: >-
+        REQUIRED. This library's tls-probe image (docker/tls-probe/), pinned by
+        digest: it carries the reference listeners, the smoke driver and the
+        docker CLI the job runs. A registry path is site data, so no default.
+    tags:
+      type: array
+      description: >-
+        Runner tag(s), required. The client images run in a Docker-in-Docker
+        sidecar, so the job needs a privileged runner, and the runner must put
+        the service in the job's network namespace (the Kubernetes executor
+        does): the clients reach the listeners on the job's loopback.
+    cpu_selector:
+      description: >-
+        REQUIRED — a node label is site data, so this template ships no default.
+        KUBERNETES_NODE_SELECTOR_CPU pin, always emitted, so the value must
+        satisfy the runner's `node_selector_overwrite_allowed` regex.
+    dind_service:
+      default: "docker:29.9.2-dind@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977"
+      description: >-
+        Docker-in-Docker service the client containers run in. Held equal to
+        ci/templates/docker-dind.yml's by tests/test_pin_parity.py.
+    dind_mtu:
+      default: "1420"
+      description: MTU of the daemon's bridges; see ci/templates/docker-dind.yml.
+    cases_file:
+      description: >-
+        REQUIRED. The consumer's cases file: one entry per client image and
+        profile (schema in docs/INCLUDE-CONTRACT.md). A path in the consumer
+        tree, so no default.
+    profiles_dir:
+      description: >-
+        REQUIRED. Directory holding the `<profile>.cnf` files the cases name,
+        in the consumer tree. Each case's file is copied into its container
+        and checked there by sha512 before any run.
+    report_file:
+      default: "tls-client-smoke.json"
+      description: The JSON report, kept as an artifact with every run's trace.
+    workdir:
+      default: "tls-probe"
+      description: >-
+        Directory, under the checkout, for the listeners' keys and traces.
+        Only its `runs/` part (one trace per run) is kept as an artifact.
+    login_registry:
+      default: "$CI_REGISTRY"
+      description: Registry HOST `docker login` targets before any pull.
+    login_user:
+      default: "$CI_REGISTRY_USER"
+      description: Username for `login_registry` (a CI variable REFERENCE).
+    login_password:
+      default: "$CI_REGISTRY_PASSWORD"
+      description: >-
+        Password/token for `login_registry` (a CI variable REFERENCE, never a
+        literal — it is echoed into `docker login --password-stdin`).
+    schedule_guard:
+      default: "$TLS_CLIENT_SMOKE_SCHEDULE"
+      description: >-
+        Rule expression that must be truthy for a scheduled pipeline to run the
+        job, so only the schedule that sets it (weekly, say) pays for the pulls.
+        Interpolated INSIDE a single-quoted `rules:if`: no single quote.
+    changes:
+      type: array
+      description: >-
+        REQUIRED. Paths whose change runs the job on a merge request: the cases
+        file, the profiles, and whatever pins the listed images. A run pulls
+        every listed image, so there is no catch-all default.
+    job_memory_limit:
+      default: "1Gi"
+      description: >-
+        KUBERNETES_MEMORY_LIMIT for the job pod (listeners and driver). Sizing
+        policy: docs/INCLUDE-CONTRACT.md § Resource inputs.
+    job_memory_request:
+      default: "256Mi"
+      description: KUBERNETES_MEMORY_REQUEST for the job pod.
+    job_cpu_request:
+      default: "200m"
+      description: >-
+        KUBERNETES_CPU_REQUEST for the job pod; the client containers run in the
+        DinD service, not here.
+    service_memory_limit:
+      default: "3Gi"
+      description: >-
+        KUBERNETES_SERVICE_MEMORY_LIMIT for the DinD service: the client
+        containers run there, one at a time, each under its case's `memory`.
+    service_memory_request:
+      default: "512Mi"
+      description: KUBERNETES_SERVICE_MEMORY_REQUEST for the DinD service.
+---
+# Runs each client image of a cases file under its TLS client profile against
+# the tls-probe listeners and fails on any result the profile's class forbids.
+# Needs a PRIVILEGED runner. Contract: docs/INCLUDE-CONTRACT.md.
+"$[[ inputs.job_name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  tags: $[[ inputs.tags ]]
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - scheduler_failure
+  services:
+    # Explicit alias: the runner derives one from the image name, and a
+    # digest-pinned name must still answer at the `docker` host DOCKER_HOST uses.
+    - name: $[[ inputs.dind_service ]]
+      alias: docker
+      command:
+        - "--mtu=$[[ inputs.dind_mtu ]]"
+        - "--default-network-opt=bridge=com.docker.network.driver.mtu=$[[ inputs.dind_mtu ]]"
+  variables:
+    KUBERNETES_MEMORY_LIMIT: $[[ inputs.job_memory_limit ]]
+    KUBERNETES_MEMORY_REQUEST: $[[ inputs.job_memory_request ]]
+    KUBERNETES_CPU_REQUEST: $[[ inputs.job_cpu_request ]]
+    KUBERNETES_SERVICE_MEMORY_LIMIT: $[[ inputs.service_memory_limit ]]
+    KUBERNETES_SERVICE_MEMORY_REQUEST: $[[ inputs.service_memory_request ]]
+    KUBERNETES_NODE_SELECTOR_CPU: "$[[ inputs.cpu_selector ]]"
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    TLS_SMOKE_CASES: "$[[ inputs.cases_file ]]"
+    TLS_SMOKE_PROFILES: "$[[ inputs.profiles_dir ]]"
+    TLS_SMOKE_REPORT: "$[[ inputs.report_file ]]"
+    TLS_SMOKE_WORKDIR: "$[[ inputs.workdir ]]"
+  script:
+    - tls-probe listen --workdir "$TLS_SMOKE_WORKDIR"
+    # The daemon can lag the job start; a pull before it answers fails as
+    # "Cannot connect to the Docker daemon".
+    - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; echo "waiting for docker daemon ($i/30)..."; sleep 2; done
+    - echo "$[[ inputs.login_password ]]" | docker login -u "$[[ inputs.login_user ]]" --password-stdin "$[[ inputs.login_registry ]]"
+    # --network host: the DinD service shares the job pod's namespace, so each
+    # client container reaches the listeners on 127.0.0.1.
+    - tls-probe smoke --workdir "$TLS_SMOKE_WORKDIR" --cases "$TLS_SMOKE_CASES" --profiles "$TLS_SMOKE_PROFILES" --report "$TLS_SMOKE_REPORT" --network host
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - $[[ inputs.report_file ]]
+      - $[[ inputs.workdir ]]/runs/
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $[[ inputs.schedule_guard ]]'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: $[[ inputs.changes ]]
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual

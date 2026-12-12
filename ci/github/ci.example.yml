@@ -27,13 +27,19 @@ env:
   YAMLLINT_VERSION: "1.38.0"
   KUSTOMIZE_VERSION: "5.8.2"
   KUSTOMIZE_SHA256: "06af0a202c2b831207d0173f9c9cdb1b30abceca0747cb3fbb72792d26055c95"
+  KUSTOMIZE_SHA512: ""
   KUBECONFORM_VERSION: "0.8.0"
   KUBECONFORM_SHA256: "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+  KUBECONFORM_SHA512: ""
   SHELLCHECK_VERSION: "0.11.0"
   SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+  SHELLCHECK_SHA512: ""
   RUFF_VERSION: "0.17.3"
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  # Each *_SHA512 is checked beside its sha256 when set; empty checks the
+  # sha256 alone.
+  GITLEAKS_SHA512: ""
   # The cluster's Kubernetes minor. Set repository variable K8S_VERSION to your
   # own: a byte-identical copy cannot take a copier answer. The fallback is held
   # equal to ci/validate/flux-lint.yml's by tests/test_pin_parity.py.
@@ -88,17 +94,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bin"
-          fetch() {  # <url> <sha256> <member>
+          fetch() {  # <url> <sha256> <member> <sha512, empty when unpinned>
             curl -fsSL -o "$RUNNER_TEMP/tool.tar.gz" "$1"
             echo "$2  $RUNNER_TEMP/tool.tar.gz" | sha256sum -c -
+            if [ -n "$4" ]; then echo "$4  $RUNNER_TEMP/tool.tar.gz" | sha512sum -c -; fi
             tar xzf "$RUNNER_TEMP/tool.tar.gz" -C "$RUNNER_TEMP/bin" "$3"
           }
           fetch \
             "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" \
-            "$KUSTOMIZE_SHA256" kustomize
+            "$KUSTOMIZE_SHA256" kustomize "$KUSTOMIZE_SHA512"
           fetch \
             "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            "$KUBECONFORM_SHA256" kubeconform
+            "$KUBECONFORM_SHA256" kubeconform "$KUBECONFORM_SHA512"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Render + validate
         run: |
@@ -176,6 +183,7 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/sc.tar.xz" \
             "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
           echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/sc.tar.xz" | sha256sum -c -
+          if [ -n "$SHELLCHECK_SHA512" ]; then echo "$SHELLCHECK_SHA512  $RUNNER_TEMP/sc.tar.xz" | sha512sum -c -; fi
           mkdir -p "$RUNNER_TEMP/bin"
           tar xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP/bin" \
             --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
@@ -277,6 +285,7 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          if [ -n "$GITLEAKS_SHA512" ]; then echo "$GITLEAKS_SHA512  $RUNNER_TEMP/gitleaks.tar.gz" | sha512sum -c -; fi
           mkdir -p "$RUNNER_TEMP/bin"
           tar xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/bin" gitleaks
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

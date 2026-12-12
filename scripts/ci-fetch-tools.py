@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install pinned CI tool binaries into a workspace bin, verified by sha256.
+"""Install pinned CI tool binaries into a workspace bin, verified by every pin.
 
 Stdlib only, no root and no package manager. Usage, pins and exit codes:
 docs/SCRIPTS.md.
@@ -25,6 +25,8 @@ BINARY_MODE = 0o755
 RAW = "raw"
 ARCHIVE_MODES = {"tar.gz": "r:gz", "tar.xz": "r:xz"}
 ASSETS_DIR = ".assets"
+# Each pin a tool carries is checked; an empty one is not a pin.
+ALGORITHMS = ("sha256", "sha512")
 # Read-only, a directory, and the final component not followed, so a rename
 # through this descriptor stays inside the cache.
 OPEN_CACHE_FLAGS = (
@@ -45,11 +47,12 @@ class Tool:
     sha256: str
     kind: str
     member: str = ""
+    sha512: str = ""
 
 
-# linux-amd64 pins. Every sha256 is computed from the asset itself and
-# cross-checked against the project's published checksums; shellcheck
-# publishes none. `{version}` renders from the effective version.
+# linux-amd64 pins. Every sha256 is computed from the asset and cross-checked
+# against the project's published checksums (shellcheck publishes none); a sha512
+# is computed from the asset that sha256 verified. `{version}` is the effective one.
 
 # A tool bump lands here. In weisssrv-lib, tests/test_pin_parity.py holds every
 # ci/ template and example workflow that installs the same tool equal to it.
@@ -60,6 +63,14 @@ TOOLS: dict[str, Tool] = {
         sha256="265b9d1e55ef0d5306a436018af6d2b686c2ce051f03d968f7464ecb1372a7e8",
         kind="tar.gz",
         member="alertmanager-{version}.linux-amd64/amtool",
+    ),
+    "crane": Tool(
+        version="0.22.1",
+        url="https://github.com/google/go-containerregistry/releases/download/v{version}/go-containerregistry_Linux_x86_64.tar.gz",
+        sha256="0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0",
+        kind="tar.gz",
+        member="crane",
+        sha512="ce98e3589992cc2381fca98c59dec3437c29de347109a6b919919daaabeb2ed11deac2bbc402739ddd8bec3edcb717e382aef301ffc8d2555d642118a949e68c",
     ),
     "flux": Tool(
         version="2.9.6",
@@ -127,17 +138,30 @@ def default_dir(env: dict | None = None) -> Path:
 
 
 def resolve(name: str, tool: Tool, env: dict | None = None) -> Tool:
-    """The tool with `TOOL_<NAME>_VERSION` / `TOOL_<NAME>_SHA256` applied."""
+    """The tool with `TOOL_<NAME>_VERSION` / `_SHA256` / `_SHA512` applied.
+
+    Env pins replace the table's pin set whole, so a table pin never meets an
+    asset it was not computed from.
+    """
     env = os.environ if env is None else env
     key = name.upper()
     version = env.get("TOOL_%s_VERSION" % key)
-    sha256 = env.get("TOOL_%s_SHA256" % key)
-    if version and not sha256:
+    pins = {alg: env.get("TOOL_%s_%s" % (key, alg.upper()), "") for alg in ALGORITHMS}
+    if version and not any(pins.values()):
         raise FetchError(
-            "TOOL_%s_VERSION pins %s at %s but TOOL_%s_SHA256 is unset — an "
-            "overridden version needs its own checksum" % (key, name, version, key)
+            "TOOL_%s_VERSION pins %s at %s but neither TOOL_%s_SHA256 nor "
+            "TOOL_%s_SHA512 is set — an overridden version needs its own "
+            "checksum" % (key, name, version, key, key)
         )
-    return replace(tool, version=version or tool.version, sha256=sha256 or tool.sha256)
+    if not any(pins.values()):
+        return tool
+    return replace(tool, version=version or tool.version, **pins)
+
+
+def pins_of(tool: Tool) -> list[tuple[str, str]]:
+    """(algorithm, expected hex) for each pin the tool carries."""
+    found = [(alg, getattr(tool, alg).strip().lower()) for alg in ALGORITHMS]
+    return [(alg, value) for alg, value in found if value]
 
 
 def download(url: str, target: Path) -> None:
@@ -150,23 +174,27 @@ def download(url: str, target: Path) -> None:
         raise FetchError("failed to download %s: %s" % (url, exc)) from exc
 
 
-def digest(path: Path) -> str:
-    """The sha256 of `path`, hex, read in chunks so a large asset fits."""
-    found = hashlib.sha256()
+def digest(path: Path, algorithm: str = "sha256") -> str:
+    """The `algorithm` digest of `path`, hex, read in chunks so a large asset fits."""
+    found = hashlib.new(algorithm)
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             found.update(chunk)
     return found.hexdigest()
 
 
-def verify(path: Path, expected: str, label: str) -> None:
-    """Raises unless `path` hashes to `expected`."""
-    found = digest(path)
-    if found != expected.strip().lower():
-        raise FetchError(
-            "sha256 mismatch for %s: pinned %s, downloaded %s"
-            % (label, expected, found)
-        )
+def verify(path: Path, tool: Tool, label: str) -> None:
+    """Raises unless `path` hashes to every pin the tool carries."""
+    pins = pins_of(tool)
+    if not pins:
+        raise FetchError("%s pins no checksum: set its sha256 or sha512" % label)
+    for algorithm, expected in pins:
+        found = digest(path, algorithm)
+        if found != expected:
+            raise FetchError(
+                "%s mismatch for %s: pinned %s, downloaded %s"
+                % (algorithm, label, expected, found)
+            )
 
 
 def safe_member(member: str) -> str:
@@ -269,8 +297,14 @@ def stamp_path(directory: Path, name: str) -> Path:
 
 
 def stamp_text(tool: Tool, installed: str) -> str:
-    """The effective version, the pinned asset's digest and the binary's own."""
-    return "%s %s %s\n" % (tool.version, tool.sha256.strip().lower(), installed)
+    """The effective version, the pinned asset's digests and the binary's own.
+
+    A tool pinned by sha256 alone keeps the three-field stamp it always had.
+    """
+    fields = [tool.version, tool.sha256.strip().lower() or "-", installed]
+    if tool.sha512.strip():
+        fields.append(tool.sha512.strip().lower())
+    return " ".join(fields) + "\n"
 
 
 def asset_path(directory: Path, name: str) -> Path:
@@ -285,10 +319,12 @@ def cached_asset(name: str, tool: Tool, directory: Path) -> Path | None:
     absent and the download happens again.
     """
     asset = in_cache(directory, asset_path(directory, name))
+    pins = pins_of(tool)
     try:
-        return asset if digest(asset) == tool.sha256.strip().lower() else None
+        matches = bool(pins) and all(digest(asset, alg) == want for alg, want in pins)
     except OSError:
         return None
+    return asset if matches else None
 
 
 def obtain_asset(
@@ -301,7 +337,7 @@ def obtain_asset(
     url = tool.url.format(version=tool.version)
     fresh = staging / "asset"
     download(url, fresh)
-    verify(fresh, tool.sha256, "%s %s (%s)" % (name, tool.version, url))
+    verify(fresh, tool, "%s %s (%s)" % (name, tool.version, url))
     return fresh, True
 
 
@@ -388,16 +424,18 @@ def install_tool(name: str, tool: Tool, directory: Path, force: bool = False) ->
 def pin_table(tools: dict | None = None, env: dict | None = None) -> str:
     """The pinned table as `--list` prints it, with env overrides applied."""
     tools = TOOLS if tools is None else tools
-    lines = ["%-12s %-10s %s" % ("TOOL", "VERSION", "SHA256")]
+    lines = ["%-12s %-10s %-16s %s" % ("TOOL", "VERSION", "SHA256", "SHA512")]
     for name in sorted(tools):
         tool = resolve(name, tools[name], env)
-        lines.append("%-12s %-10s %s" % (name, tool.version, tool.sha256[:16]))
+        lines.append("%-12s %-10s %-16s %s" % (
+            name, tool.version, tool.sha256[:16] or "-", tool.sha512[:16] or "-",
+        ))
     return "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Install pinned CI tool binaries, verified by sha256."
+        description="Install pinned CI tool binaries, verified by sha256 and sha512."
     )
     parser.add_argument("tools", nargs="*", metavar="TOOL", help="tool names to install")
     parser.add_argument(

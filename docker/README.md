@@ -1,12 +1,12 @@
 # docker/
 
-Build contexts for the two images the molecule CI toolkit consumes, which this
-library publishes.
+Build contexts for the images this library publishes, one per row below.
 
 | Image | Context | What it is |
 |---|---|---|
 | `molecule-ci` | `docker/molecule-ci/` | the **job** image CI runs the script in: docker CLI (for the DinD sidecar) + the pinned molecule/ansible pip deps + galaxy collections |
 | `molecule-test` | `docker/molecule-test/` | the **test** image molecule spins up: systemd-enabled Debian with the roles' apt dependencies pre-installed |
+| `tls-probe` | `docker/tls-probe/` | the **job** image of `ci/test/tls-client-profile-smoke.yml`: Debian 13 with OpenSSL 3.5.10 or later (the build fails below it), the six reference listeners and the smoke driver (`tls-probe listen`, `tls-probe smoke`), and a docker CLI for the client containers. Pin it by digest |
 
 Every base is pinned by manifest-list digest; bump deliberately with
 `docker buildx imagetools inspect <image>:<tag>`.
@@ -19,7 +19,7 @@ the version the scenarios pin; a mismatch costs the cache, not the run.
 
 ## Consuming the published images
 
-This library's own pipeline builds and pushes both images to its project
+This library's own pipeline builds and pushes every image to its project
 registry, so a consumer does not need these build contexts at all:
 
 | Tag | Written by | Use it for |
@@ -71,7 +71,9 @@ Build each image as a **separate job** scoped to its own path
 (`docker/molecule-ci/**` vs `docker/molecule-test/**`): a pip pin bump must not
 rebuild molecule-test's ~40-package apt layer, and an apt change must not
 rebuild molecule-ci's pip + galaxy layers. That is how this library's own
-pipeline wires them — two `docker-build` includes with disjoint `changes`.
+pipeline wires them — one `docker-build` include per image, with disjoint
+`changes`, each retagged by `publish-image-tags` (held together by
+`tests/test_lib_pipeline.py`).
 
 ## Pins are per-image, not per-repo
 

@@ -131,3 +131,43 @@ def test_publish_image_tags_fails_closed(tmp_path, errors, needle):
     assert res.returncode == 1
     assert needle in res.stderr
     assert "push" not in log
+
+
+# --- every image this repo builds is published under the release tag -------------
+
+
+def _image_builds() -> dict:
+    """image_name -> inputs, for each docker-build include of the pipeline."""
+    return {
+        entry["inputs"]["image_name"]: entry["inputs"]
+        for entry in _ci(LIB_CI)["include"]
+        if isinstance(entry, dict) and entry.get("local") == "/ci/build/docker-build.yml"
+    }
+
+
+def _retagged() -> list:
+    """The image names the publish-image-tags loop walks."""
+    for line in _retag_script().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("for img in ") and stripped.endswith("; do"):
+            return stripped.removeprefix("for img in ").removesuffix("; do").split()
+    raise AssertionError("publish-image-tags has no `for img in ...; do` loop")
+
+
+class TestEveryBuiltImageIsPublished:
+    def test_each_docker_context_has_one_build(self):
+        contexts = sorted(p.parent.name for p in (REPO / "docker").glob("*/Dockerfile"))
+        assert sorted(_image_builds()) == contexts
+
+    def test_each_build_is_retagged_at_the_release(self):
+        """A consumer pins images at the tag it pins the templates at."""
+        assert sorted(_retagged()) == sorted(_image_builds())
+
+    def test_each_build_rebuilds_on_its_own_context_only(self):
+        for name, inputs in _image_builds().items():
+            assert inputs["context"] == f"docker/{name}"
+            assert inputs["changes"] == [f"docker/{name}/**/*"], name
+            assert inputs.get("schedule_when") == "never", name
+
+    def test_the_tls_probe_image_is_built(self):
+        assert "tls-probe" in _image_builds()

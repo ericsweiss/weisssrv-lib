@@ -181,3 +181,63 @@ class TestInstallStepFailsClosed:
         result = run_step(tmp_path, hashlib.sha256(PAYLOAD).hexdigest())
         assert result.returncode == 0, result.stdout + result.stderr
         assert (tmp_path / "install-ran").exists()
+
+
+def run_step_with(
+    tmp_path: Path, record_sha512: bool = False, **inputs: str
+) -> subprocess.CompletedProcess:
+    """The step under stubs, with the given input values; `record_sha512`
+    puts a sha512sum first on PATH that only records that it ran."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    marker = tmp_path / "install-ran"
+    write_stubs(bindir, marker)
+    if record_sha512:
+        stub = bindir / "sha512sum"
+        stub.write_text(f'#!/bin/sh\necho sha512sum >> "{tmp_path}/sha512-ran"\n')
+        stub.chmod(0o755)
+    return subprocess.run(
+        ["bash", "-c", resolved_step(**inputs)],
+        env={"PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+class TestSha512PinBesideTheSha256:
+    """`kubectl_sha512` is checked when set; empty keeps today's single check."""
+
+    def test_the_input_defaults_to_empty(self) -> None:
+        spec, _ = _documents()
+        assert spec["spec"]["inputs"]["kubectl_sha512"]["default"] == ""
+
+    def test_the_default_render_never_runs_sha512sum(self, tmp_path) -> None:
+        require_tool("sha256sum", "kubectl-setup checksum bootstrap")
+        result = run_step_with(
+            tmp_path, record_sha512=True,
+            kubectl_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "install-ran").exists()
+        assert not (tmp_path / "sha512-ran").exists(), "an empty pin was checked"
+
+    def test_a_mismatched_sha512_aborts_before_install(self, tmp_path) -> None:
+        require_tool("sha512sum", "kubectl-setup checksum bootstrap")
+        result = run_step_with(
+            tmp_path,
+            kubectl_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
+            kubectl_sha512="0" * 128,
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (tmp_path / "install-ran").exists()
+
+    def test_a_matching_sha512_reaches_install(self, tmp_path) -> None:
+        require_tool("sha512sum", "kubectl-setup checksum bootstrap")
+        result = run_step_with(
+            tmp_path,
+            kubectl_sha256=hashlib.sha256(PAYLOAD).hexdigest(),
+            kubectl_sha512=hashlib.sha512(PAYLOAD).hexdigest(),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "install-ran").exists()

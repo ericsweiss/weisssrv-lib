@@ -118,3 +118,68 @@ class TestBootstrapStepFailsClosed:
         result = run_step(tmp_path, hashlib.sha256(CLI_PAYLOAD).hexdigest())
         assert result.returncode == 0, result.stdout + result.stderr
         assert (tmp_path / "tar-ran").exists()
+
+
+def run_step_with_sha512(
+    tmp_path: Path, template: Path, cli_sha512: str = "", buildx_sha512: str = ""
+) -> subprocess.CompletedProcess:
+    """The step with matching sha256 pins and the given SHA-512 pins."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    marker = tmp_path / "tar-ran"
+    write_stubs(bindir, marker)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(tmp_path / "home"),
+        "TMPDIR": str(tmp_path),
+        "DOCKER_CLI_VERSION": "29.9.2",
+        "DOCKER_CLI_SHA256_AMD64": hashlib.sha256(CLI_PAYLOAD).hexdigest(),
+        "DOCKER_CLI_SHA256_ARM64": hashlib.sha256(CLI_PAYLOAD).hexdigest(),
+        "DOCKER_CLI_SHA512_AMD64": cli_sha512,
+        "DOCKER_CLI_SHA512_ARM64": cli_sha512,
+        "BUILDX_VERSION": "v0.35.0",
+        "BUILDX_SHA256_AMD64": hashlib.sha256(BUILDX_PAYLOAD).hexdigest(),
+        "BUILDX_SHA256_ARM64": hashlib.sha256(BUILDX_PAYLOAD).hexdigest(),
+        "BUILDX_SHA512_AMD64": buildx_sha512,
+        "BUILDX_SHA512_ARM64": buildx_sha512,
+    }
+    return subprocess.run(
+        ["bash", "-c", bootstrap_step(template)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("template", [DOCKER_DIND_TEMPLATE, DOCKER_BUILD_TEMPLATE])
+class TestSha512PinsBesideTheSha256:
+    """A SHA-512 pin is checked when set; empty keeps today's single check."""
+
+    def test_empty_sha512_pins_change_nothing(self, tmp_path, template):
+        require_tool("sha256sum", "docker-dind checksum bootstrap")
+        result = run_step_with_sha512(tmp_path, template)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").exists()
+
+    def test_a_mismatched_cli_sha512_aborts_before_tar(self, tmp_path, template):
+        require_tool("sha512sum", "docker-dind checksum bootstrap")
+        result = run_step_with_sha512(tmp_path, template, cli_sha512="0" * 128)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (tmp_path / "tar-ran").exists()
+
+    def test_a_mismatched_buildx_sha512_aborts(self, tmp_path, template):
+        require_tool("sha512sum", "docker-dind checksum bootstrap")
+        result = run_step_with_sha512(tmp_path, template, buildx_sha512="0" * 128)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "docker-buildx" in result.stdout + result.stderr
+
+    def test_matching_sha512_pins_reach_the_daemon_probe(self, tmp_path, template):
+        require_tool("sha512sum", "docker-dind checksum bootstrap")
+        result = run_step_with_sha512(
+            tmp_path, template,
+            cli_sha512=hashlib.sha512(CLI_PAYLOAD).hexdigest(),
+            buildx_sha512=hashlib.sha512(BUILDX_PAYLOAD).hexdigest(),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").exists()

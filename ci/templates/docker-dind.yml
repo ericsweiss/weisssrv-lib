@@ -37,6 +37,17 @@ spec:
       default: "d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda"
     buildx_sha256_arm64:
       default: "c4248d6cbc4a619a7e0b4609c11e509ad4ac0b475e1c64817c0ac20c5d90c766"
+    docker_cli_sha512_amd64:
+      default: ""
+      description: >-
+        Optional SHA-512 pins, checked beside the sha256 of the same download
+        when set. Empty checks the sha256 alone, as before.
+    docker_cli_sha512_arm64:
+      default: ""
+    buildx_sha512_amd64:
+      default: ""
+    buildx_sha512_arm64:
+      default: ""
     login_registry:
       default: "$CI_REGISTRY"
       description: >-
@@ -86,6 +97,10 @@ spec:
     BUILDX_VERSION: "$[[ inputs.buildx_version ]]"
     BUILDX_SHA256_AMD64: "$[[ inputs.buildx_sha256_amd64 ]]"
     BUILDX_SHA256_ARM64: "$[[ inputs.buildx_sha256_arm64 ]]"
+    DOCKER_CLI_SHA512_AMD64: "$[[ inputs.docker_cli_sha512_amd64 ]]"
+    DOCKER_CLI_SHA512_ARM64: "$[[ inputs.docker_cli_sha512_arm64 ]]"
+    BUILDX_SHA512_AMD64: "$[[ inputs.buildx_sha512_amd64 ]]"
+    BUILDX_SHA512_ARM64: "$[[ inputs.buildx_sha512_arm64 ]]"
   before_script:
     # Install the static docker CLI (NOT docker.io: some bases ship only the
     # daemon, no CLI). Needs curl, tar and `dpkg --print-architecture`, so a
@@ -94,25 +109,27 @@ spec:
       set -eo pipefail
       ARCH=$(dpkg --print-architecture)
       case "$ARCH" in
-        amd64) DOCKER_ARCH=x86_64; DOCKER_SHA256="$DOCKER_CLI_SHA256_AMD64" ;;
-        arm64) DOCKER_ARCH=aarch64; DOCKER_SHA256="$DOCKER_CLI_SHA256_ARM64" ;;
+        amd64) DOCKER_ARCH=x86_64; DOCKER_SHA256="$DOCKER_CLI_SHA256_AMD64"; DOCKER_SHA512="$DOCKER_CLI_SHA512_AMD64" ;;
+        arm64) DOCKER_ARCH=aarch64; DOCKER_SHA256="$DOCKER_CLI_SHA256_ARM64"; DOCKER_SHA512="$DOCKER_CLI_SHA512_ARM64" ;;
         *) echo "unsupported arch: $ARCH"; exit 1 ;;
       esac
       # Per-job download dir: fixed /tmp paths collide when jobs share /tmp.
       dl=$(mktemp -d)
       curl -fsSL "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" -o "$dl/docker.tgz"
       echo "${DOCKER_SHA256}  $dl/docker.tgz" | sha256sum -c -
+      if [ -n "${DOCKER_SHA512}" ]; then echo "${DOCKER_SHA512}  $dl/docker.tgz" | sha512sum -c -; fi
       tar xz --strip-components=1 -C /usr/local/bin -f "$dl/docker.tgz" docker/docker
       docker --version
       # Install the Docker buildx CLI plugin (pinned + sha256). Without it
       # DOCKER_BUILDKIT=1 fails: "BuildKit is enabled but the buildx component
       # is missing or broken".
       case "$ARCH" in
-        amd64) BUILDX_SHA256="$BUILDX_SHA256_AMD64" ;;
-        arm64) BUILDX_SHA256="$BUILDX_SHA256_ARM64" ;;
+        amd64) BUILDX_SHA256="$BUILDX_SHA256_AMD64"; BUILDX_SHA512="$BUILDX_SHA512_AMD64" ;;
+        arm64) BUILDX_SHA256="$BUILDX_SHA256_ARM64"; BUILDX_SHA512="$BUILDX_SHA512_ARM64" ;;
       esac
       curl -fsSL "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-${ARCH}" -o "$dl/docker-buildx"
       echo "${BUILDX_SHA256}  $dl/docker-buildx" | sha256sum -c -
+      if [ -n "${BUILDX_SHA512}" ]; then echo "${BUILDX_SHA512}  $dl/docker-buildx" | sha512sum -c -; fi
       mkdir -p "$HOME/.docker/cli-plugins"
       install -m 0755 "$dl/docker-buildx" "$HOME/.docker/cli-plugins/docker-buildx"
       rm -rf "$dl"

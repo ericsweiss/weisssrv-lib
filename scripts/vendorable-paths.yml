@@ -193,6 +193,9 @@ vendorable:
   - scripts/version-bump-mr.py
   - scripts/version-check-ci.py
   - scripts/wait-for-reloader-roll.sh
+  # Runs one command under one TLS client profile; the profile files are the
+  # consumer's own, so nothing else travels with it.
+  - scripts/with-tls-profile.sh
   # Test helpers and suites that travel with their script, so a vendored gate
   # arrives with the proof it can fail. Each suite below drives its gate
   # through tests/script_loader.py and reads nothing else in this tree.

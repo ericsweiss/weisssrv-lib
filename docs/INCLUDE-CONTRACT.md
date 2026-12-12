@@ -55,6 +55,7 @@ Each template repo's own pipeline is a different set, recorded in its own
 | [`ci/validate/flux-lint.yml`](#civalidateflux-lintyml) | | ● | ● | ● |
 | [`ci/security/secret-detection.yml`](#cisecuritysecret-detectionyml) | ● | ● | ● | ● |
 | [`ci/test/python-tests.yml`](#citestpython-testsyml) | ● | ● | | ● |
+| [`ci/test/tls-client-profile-smoke.yml`](#citesttls-client-profile-smokeyml) | | ○ | | ○ |
 | [`ci/build/docker-build.yml`](#cibuilddocker-buildyml) | ●‡ | | ●† | |
 | [`ci/review/pr-agent.yml`](#cireviewpr-agentyml) | ● | ● | ● | ● |
 | [`ci/release/semantic-release.yml`](#cireleasesemantic-releaseyml) | ● | | ● | ●* |
@@ -67,8 +68,7 @@ Each template repo's own pipeline is a different set, recorded in its own
 | [`ci/deploy/kubectl-setup.yml`](#deploy-templates-cideploy) | | ● | | ● |
 | [`ci/deploy/cluster-verify-base.yml`](#deploy-templates-cideploy) | | ○ | | ○ |
 
-●‡ = two separate `docker-build` entries, one per published image
-(molecule-ci, molecule-test).
+●‡ = one `docker-build` entry per `docker/` context (each a published image).
 ●* = copier-gated on `enable_semantic_release` (cluster template only).
 †  = copier-gated on `enable_image_build` (app template). Every other entry
 is unconditional. The app template has no `enable_semantic_release` question,
@@ -77,6 +77,7 @@ so its tenant always gets the release job.
 weisssrv runs the runbook-anchors gate from its own consolidated gate job and
 the cluster template runs no equivalent; the tenant extends
 `ci/build/docker-build.yml` directly instead of `ci/templates/docker-dind.yml`;
+`tls-client-profile-smoke` waits for its first consumer;
 and no consumer takes `cluster-verify-base`, `cluster-drift-plan` or
 `terraform-tflint` yet. Until a consumer
 adopts one, treat its defaults as free to change. weisssrv and the cluster
@@ -178,7 +179,7 @@ templates in step.
 Every lint, validate, test, build and security template that defines a named job
 takes `job_memory_limit`, `job_memory_request` and `job_cpu_request`, and emits
 them as `KUBERNETES_MEMORY_LIMIT`, `KUBERNETES_MEMORY_REQUEST` and
-`KUBERNETES_CPU_REQUEST`. That is 13 templates. Six job-defining templates
+`KUBERNETES_CPU_REQUEST`. That is 14 templates. Six job-defining templates
 take none of the three and run at the runner default:
 `ci/maintenance/version-check.yml`, `ci/maintenance/version-bump-bot.yml`,
 `ci/release/semantic-release.yml`, `ci/review/pr-agent.yml`,
@@ -188,6 +189,8 @@ unknown-input failure at pipeline creation.
 `ci/build/docker-build.yml` and `ci/templates/docker-dind.yml` additionally take
 `service_memory_limit` (3Gi) and `service_memory_request` (512Mi) for the dind
 service, sized independently of the job container.
+`ci/test/tls-client-profile-smoke.yml` takes the same two for the dind service
+its client containers run in.
 
 The defaults are right-sized per job class so concurrent pipelines pack into the
 runner namespace's `limits.memory` quota instead of every job costing the runner
@@ -196,7 +199,7 @@ default:
 | Limit / request / CPU request | Templates |
 | --- | --- |
 | 512Mi / 128Mi / 100m | yaml-lint, shellcheck, docs-link-check, comment-length, runbook-anchors, terraform-tflint |
-| 1Gi / 256Mi / 200m | python-lint, terraform |
+| 1Gi / 256Mi / 200m | python-lint, terraform, tls-client-profile-smoke |
 | 1500Mi / 512Mi / 300m | ansible-lint, python-tests |
 | 2Gi / 512Mi / 300m | flux-lint, secret-detection |
 | 4Gi / 1Gi / 900m | docker-build |
@@ -614,6 +617,7 @@ the heaviest scenarios run 8-11 minutes per attempt.
 | `helm_sha256` | the sha for `helm_version` | moves with it |
 | `flux_version` | `2.9.6` | substitute mode only — the flux CLI whose `envsubst --strict` decides whether the post-build will reconcile. Held equal to the versions ConfigMap's own `flux_version` by the job, which fails on a mismatch rather than linting with a parser the cluster does not run |
 | `flux_sha256` | the sha for `flux_version` | moves with it |
+| `kubeconform_sha512`, `kustomize_sha512`, `helm_sha512`, `flux_sha512` | `""` | optional SHA-512 of the same tarball, checked beside its sha256 when set (a cached tarball too). Empty checks the sha256 alone, so the default renders today's checks. `kustomize`, `kubeconform` and `flux` are held equal to `scripts/ci-fetch-tools.py`'s `sha512` by `tests/test_pin_parity.py` |
 | `pyyaml_version` | `6.0.3` | pins the ConfigMap and `spec.path` parsers `flux-lint.sh` runs |
 | `k8s_version` | `""` | empty = derived from the ConfigMap's `k3s_version` (substitute mode); simple mode falls back to 1.36.0 |
 | `kustomize_path` | `kubernetes/flux` | simple mode only — the ONE directory that arm builds. The default is the tenant layout the app template renders; a repo laid out differently passes the path it actually reconciles |
@@ -868,6 +872,7 @@ the heaviest scenarios run 8-11 minutes per attempt.
 | `buildx_version` | `v0.35.0` |  |
 | `buildx_sha256_amd64` | the sha for `buildx_version` | moves with it |
 | `buildx_sha256_arm64` | the sha for `buildx_version` | moves with it |
+| `docker_cli_sha512_amd64`, `docker_cli_sha512_arm64`, `buildx_sha512_amd64`, `buildx_sha512_arm64` | `""` | optional SHA-512 of the same downloads, checked beside the sha256 when set; empty checks the sha256 alone, as before. Held equal to `ci/templates/docker-dind.yml`'s, and the molecule-ci and tls-probe images' static CLIs check one exactly when these carry one (`tests/test_pin_parity.py`) |
 | `registry` | `$CI_REGISTRY_IMAGE` | must agree with the login trio |
 | `login_registry` | `$CI_REGISTRY` |  |
 | `login_user` | `$CI_REGISTRY_USER` |  |
@@ -1012,6 +1017,92 @@ the heaviest scenarios run 8-11 minutes per attempt.
   library: installing them needs write access to the apt lock, which the shared
   non-privileged runner does not have, so a tenant clears it and picks an image
   that already ships what its tests need (the full `python:3.14` has git).
+
+## ci/test/tls-client-profile-smoke.yml
+
+- **What it proves:** each client image a consumer lists, run under the TLS
+  client profile it is given, does what that profile's class must do against
+  six reference listeners: **S** SecP384r1MLKEM1024 only, **K** MLKEM1024 only,
+  **H** X25519MLKEM768 only, **C** X25519 only (each TLS 1.3), **R** TLS 1.2 only
+  with an RSA-4096 leaf and DHE-RSA / ECDHE-RSA AES-256-GCM, **A** TLS 1.3 with
+  AES-128-GCM and ChaCha20 only. `pq-strict` must complete at S on the target
+  with AES-256 and be refused everywhere else; `pq-vendor` must complete at S,
+  K and H and be refused at C, R and A; `pq-reach` must complete everywhere.
+  At every listener a `pq-strict` ClientHello must offer exactly the target as
+  group and key share and AES-256 as its one TLS 1.3 suite, and a `pq-vendor`
+  one exactly the target, MLKEM1024 and X25519MLKEM768 as groups, shares for
+  the first two and AES-256, with no HelloRetryRequest except H's (768): an
+  added group, share or suite, or another key-share layout, fails the cell
+  though no listener would refuse it. At R a refusal counts only when the
+  ClientHello offered TLS 1.3 alone, so it is the client's own. The verdict
+  is read from the listener's `-trace` of each connection, never from the
+  client's own report: a client that sends no ClientHello (a missing module, a
+  bad argument) fails a refusal cell instead of passing it, and a timeout is a
+  harness error, not a refusal.
+- **Self-test:** each case also runs once with `OPENSSL_CONF` pointing at a
+  file that does not exist, and must then complete at C, which proves the
+  harness sees a client that silently kept its defaults.
+- **Census and digest:** each case's container is `docker export`ed and every
+  file carrying a TLS library is classified: **copy** (a libcrypto/libssl, or
+  an ELF over 2 MiB with an OpenSSL version no image libcrypto has, or with
+  BoringSSL), **user** (it links an image libcrypto) or **header** (a small ELF
+  with a build-time string, such as CPython's `_hashlib` "OpenSSL 3.0.0"). A
+  case's `openssl_copies` is compared with the copies found, and its `digest`
+  with the pulled image's repo digest.
+- **How it runs:** the job image is this library's `tls-probe` image
+  (`docker/tls-probe/`), which starts the listeners on the job's loopback and
+  runs each case in its own container in the DinD sidecar with
+  `--network host`, so it needs a privileged runner whose services share the
+  job's network namespace (the Kubernetes executor). Each case's profile
+  directory is copied in with `docker cp` and its files are re-hashed (sha512)
+  as the container holds them before any run. Cases run one at a time.
+- **Cases file** (`cases_file`, YAML): `schema: 1` and a `cases:` list. Each
+  case: `id` (`[a-z0-9._-]`, unique), `image`, `profile` (a `<profile>.cnf` in
+  `profiles_dir`), and exactly one of `client` (`openssl`, `curl`, `python`,
+  `node`, `node-fetch`, `git`, `php`: the runtime's one-line client) or
+  `command` (an argv with `{url}`, `{git_url}`, `{host}`, `{port}`, `{anchor}`
+  placeholders, for an application's own HTTP library). Optional: `class`
+  (`pq-strict`, `pq-vendor`, `pq-reach`; derived from a `<class>-vN` profile
+  name otherwise), `digest` (`sha256:<hex>`), `env` (never `OPENSSL_CONF`; a
+  Node case on `pq-strict` or `pq-vendor` passes its `NODE_OPTIONS` cipher list
+  here, and it is appended to the `NODE_OPTIONS` the image's own environment
+  sets, as a deployment merges them), `executable`, `user`, `shell` (`/bin/sh`),
+  `memory` (`512m`), `census`
+  (true) and `openssl_copies`. An unknown key, a missing profile or a bad digest
+  stops the job before any container starts.
+- **Report:** `report_file` (JSON: every run's expected and observed handshake,
+  its verdict and reason, the checks and the census) and one trimmed trace per
+  run under `<workdir>/runs/`, both kept as artifacts. Exit 0 all pass, 1 a
+  result the class forbids, 2 a harness or operator error.
+- **Rules:** a merge request touching `changes`; a scheduled pipeline only when
+  `schedule_guard` is truthy (the default reads `$TLS_CLIENT_SMOKE_SCHEDULE`, so
+  only the schedule that sets it pays for the pulls); `web` as a manual job.
+  Nothing runs on the default branch after a merge.
+- **Not self-applied:** this pipeline has no client image or profile of its own
+  to prove; it builds and publishes the `tls-probe` image a consumer pins.
+- **Inputs** — the three resource inputs every job template takes are in
+  [Conventions shared by every template](#conventions-shared-by-every-template).
+
+| Input | Default | Notes |
+|---|---|---|
+| `job_name` | `tls-client-profile-smoke` |  |
+| `stage` | `test` |  |
+| `image` | **required** | the `tls-probe` image, pinned by digest; a registry path is site data |
+| `tags` | **required** | a privileged runner whose services share the job's network namespace |
+| `cpu_selector` | **required** | as in `ci/build/docker-build.yml` |
+| `dind_service` | `docker:29.9.2-dind`, digest-pinned | held equal to `ci/templates/docker-dind.yml`'s |
+| `dind_mtu` | `1420` | as in `ci/templates/docker-dind.yml` |
+| `cases_file` | **required** | the consumer's cases file |
+| `profiles_dir` | **required** | the directory of `<profile>.cnf` files the cases name |
+| `report_file` | `tls-client-smoke.json` |  |
+| `workdir` | `tls-probe` | listener keys and traces; only `runs/` is kept |
+| `login_registry` | `$CI_REGISTRY` | `docker login` before any pull |
+| `login_user` | `$CI_REGISTRY_USER` |  |
+| `login_password` | `$CI_REGISTRY_PASSWORD` | a CI variable reference, never a literal |
+| `schedule_guard` | `$TLS_CLIENT_SMOKE_SCHEDULE` | rule expression a scheduled run needs truthy; no single quote |
+| `changes` | **required** | the cases file, the profiles and whatever pins the listed images |
+| `service_memory_limit` | `3Gi` | the DinD service, where the client containers run |
+| `service_memory_request` | `512Mi` |  |
 
 ## ci/review/pr-agent.yml
 
@@ -1330,8 +1421,10 @@ hidden job. They set no `retry` — the consumer's own job supplies it.
   and compose create inherit it too. Inputs:
   `dind_service`, `dind_mtu`, `docker_cli_version`,
   `docker_cli_sha256_amd64`, `docker_cli_sha256_arm64`, `buildx_version`,
-  `buildx_sha256_amd64`, `buildx_sha256_arm64`, `login_registry`,
-  `login_user`, `login_password`, `service_memory_limit`,
+  `buildx_sha256_amd64`, `buildx_sha256_arm64`, `docker_cli_sha512_amd64`,
+  `docker_cli_sha512_arm64`, `buildx_sha512_amd64`, `buildx_sha512_arm64`
+  (each SHA-512 pin empty by default, checked beside its sha256 when set),
+  `login_registry`, `login_user`, `login_password`, `service_memory_limit`,
   `service_memory_request`. Needs a
   PRIVILEGED runner. **`extends:` REPLACES `before_script`**, so a job with its
   own bootstrap step must start it with
@@ -1407,6 +1500,7 @@ definition, and parameterising them would trade duplication for indirection.
 | `fragment_name` | `.kubectl-setup` |  |
 | `kubectl_version` | `v1.35.2` |  |
 | `kubectl_sha256` | the sha for `kubectl_version` | moves with it |
+| `kubectl_sha512` | `""` | optional SHA-512 of the same binary (`kubectl.sha512` beside the `.sha256` on dl.k8s.io), checked beside the sha256 when set; empty checks the sha256 alone, as before |
 | `secrets_source` | `1password` | `1password` reads the kubeconfig with `op read`; `env` takes it from `$KUBECONFIG_B64` |
 | `op_vault` | **required** | no default: a vault name is site data |
 | `kubeconfig_item` | `K3s Kubeconfig` |  |

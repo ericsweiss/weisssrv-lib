@@ -19,6 +19,7 @@ REQUIRED_TAGS = {
     "ci/build/docker-build.yml",
     "ci/deploy/cluster-verify-base.yml",
     "ci/deploy/deploy-base.yml",
+    "ci/test/tls-client-profile-smoke.yml",
 }
 # Templates whose `tags` text discusses root: the job or an input mode needs
 # root or DinD, or the template splits root-safe and privileged jobs.
@@ -30,6 +31,7 @@ ROOT_NOTED = {
     "ci/maintenance/version-bump-bot.yml",
     "ci/maintenance/version-check.yml",
     "ci/test/python-tests.yml",
+    "ci/test/tls-client-profile-smoke.yml",
     "ci/validate/flux-lint.yml",
     "ci/validate/terraform-drift-plan.yml",
 }

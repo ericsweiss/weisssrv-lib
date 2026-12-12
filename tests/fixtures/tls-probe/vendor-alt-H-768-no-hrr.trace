@@ -1,0 +1,187 @@
+Received TLS Record
+Header:
+  Version = TLS 1.0 (0x301)
+  Content Type = Handshake (22)
+  Length = 3088
+    ClientHello, Length=3084
+      client_version=0x303 (TLS 1.2)
+      Random:
+        gmt_unix_time=0x00E40C30
+      cipher_suites (len=2)
+        {0x13, 0x02} TLS_AES_256_GCM_SHA384
+      compression_methods (len=1)
+        No Compression (0x00)
+      extensions, length = 3009
+        extension_type=server_name(0), length=18
+        extension_type=supported_groups(10), length=8
+          SecP384r1MLKEM1024 (4589)
+          MLKEM1024 (514)
+          X25519MLKEM768 (4588)
+        extension_type=session_ticket(35), length=0
+        extension_type=encrypt_then_mac(22), length=0
+        extension_type=extended_master_secret(23), length=0
+        extension_type=signature_algorithms(13), length=42
+          mldsa65 (0x0905)
+          mldsa87 (0x0906)
+          mldsa44 (0x0904)
+          ecdsa_secp256r1_sha256 (0x0403)
+          ecdsa_secp384r1_sha384 (0x0503)
+          ecdsa_secp521r1_sha512 (0x0603)
+          ed25519 (0x0807)
+          ed448 (0x0808)
+          ecdsa_brainpoolP256r1tls13_sha256 (0x081a)
+          ecdsa_brainpoolP384r1tls13_sha384 (0x081b)
+          ecdsa_brainpoolP512r1tls13_sha512 (0x081c)
+          rsa_pss_pss_sha256 (0x0809)
+          rsa_pss_pss_sha384 (0x080a)
+          rsa_pss_pss_sha512 (0x080b)
+          rsa_pss_rsae_sha256 (0x0804)
+          rsa_pss_rsae_sha384 (0x0805)
+          rsa_pss_rsae_sha512 (0x0806)
+          rsa_pkcs1_sha256 (0x0401)
+          rsa_pkcs1_sha384 (0x0501)
+          rsa_pkcs1_sha512 (0x0601)
+        extension_type=supported_versions(43), length=3
+          TLS 1.3 (772)
+        extension_type=psk_key_exchange_modes(45), length=2
+          psk_dhe_ke (1)
+        extension_type=key_share(51), length=2891
+            NamedGroup: SecP384r1MLKEM1024 (4589)
+            NamedGroup: X25519MLKEM768 (4588)
+        extension_type=compress_certificate(27), length=5
+          zlib (1)
+          zstd (3)
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = Handshake (22)
+  Length = 1210
+    ServerHello, Length=1206
+      server_version=0x303 (TLS 1.2)
+      Random:
+        gmt_unix_time=0x3475AA20
+      cipher_suite {0x13, 0x02} TLS_AES_256_GCM_SHA384
+      compression_method: No Compression (0x00)
+      extensions, length = 1134
+        extension_type=supported_versions(43), length=2
+            TLS 1.3 (772)
+        extension_type=key_share(51), length=1124
+            NamedGroup: X25519MLKEM768 (4588)
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ChangeCipherSpec (20)
+  Length = 1
+    change_cipher_spec (1)
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 23
+  Inner Content Type = Handshake (22)
+    EncryptedExtensions, Length=2
+      No extensions
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 1137
+  Inner Content Type = Handshake (22)
+    Certificate, Length=1116
+      context (len=0):
+      certificate_list, length=1112
+        ASN.1Cert, length=583
+        No extensions
+        ASN.1Cert, length=519
+        No extensions
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 129
+  Inner Content Type = Handshake (22)
+    CertificateVerify, Length=108
+      Signature Algorithm: ecdsa_secp384r1_sha384 (0x0503)
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 69
+  Inner Content Type = Handshake (22)
+    Finished, Length=48
+
+Received TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ChangeCipherSpec (20)
+  Length = 1
+    change_cipher_spec (1)
+
+Received TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 69
+  Inner Content Type = Handshake (22)
+    Finished, Length=48
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 250
+  Inner Content Type = Handshake (22)
+    NewSessionTicket, Length=229
+        ticket_lifetime_hint=7200
+        ticket_age_add=3265177413
+        ticket_nonce (len=8): 0000000000000000
+        ticket (len=208): 91BDEE01315B55237841EF477DF1F75B85FAFB31B1F75E1594DB2474E323652B1696FD353D4ACABCA1DAA85930CFA491D6CCF6417EA4E630D4A87561B21913333DF776BD503B94E1055F133A88A5BFDB855A200A53E528D6BB2A94E0AC88F1B285D09A7FB6143B27BFD613A0A920B0EED6C59031FF9A03ACA7188D15D0954096ADCA585D299C6D257A2F778516B3D1FF78CC0A8AA4C95A9439EBCF628FF72C310B4002AE9096906C44815489B75CC5CBCE20C826C5FC7FCDF4263D03EC472BC66BB06B9FF45D1D805279D046C7990D9C
+        No extensions
+
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 250
+  Inner Content Type = Handshake (22)
+    NewSessionTicket, Length=229
+        ticket_lifetime_hint=7200
+        ticket_age_add=848734802
+        ticket_nonce (len=8): 0000000000000001
+        ticket (len=208): 91BDEE01315B55237841EF477DF1F75BBB4B1FC9EEB98504760A297F31901ACD898269FBED289952C6AAADA8032CFD701740A5C305023E8C77E97421B6098EBACC3DA6840ECA13737450912D874FBAD700BC2DF0E9BE9DC77537E10DC4791DECD3666911FA869FFA90870335199AEA34E77FF09727EA66C920AE69510206866B0E145908332A60AB50113088CF83AE3A11FBD5E6AB783F3AC00DF56A8A680F183379E2E2501795EABB4923F3ABEA75075D51031B43171381D4BEB2408DE932A803260AFD4F6A9B22265B05D9C1FF0F51
+        No extensions
+
+Received TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 41
+  Inner Content Type = ApplicationData (23)
+FILE:ok.txt
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 75
+  Inner Content Type = ApplicationData (23)
+Sent TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 19
+  Inner Content Type = Alert (21)
+    Level=warning(1), description=close notify(0)
+
+Received TLS Record
+Header:
+  Version = TLS 1.2 (0x303)
+  Content Type = ApplicationData (23)
+  Length = 19
+  Inner Content Type = Alert (21)
+    Level=warning(1), description=close notify(0)
