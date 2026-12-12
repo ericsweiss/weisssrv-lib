@@ -57,6 +57,16 @@ elif name == "apt-get":
         if plan.get("touch"):
             with open(plan["touch"], "a") as handle:
                 handle.write("changed\\n")
+        if plan.get("update") == "unsigned":
+            print("E: The repository 'http://deb.debian.org/debian trixie-backports InRelease' is not signed.")
+            sys.exit(100)
+        if plan.get("update") == "transient":
+            print("W: Failed to fetch http://deb.debian.org/debian-security/dists/trixie-security/InRelease"
+                  "  Temporary failure resolving 'deb.debian.org'")
+            if "--error-on=any" in args:
+                print("E: Some index files failed to download. They have been ignored, or old ones used instead.")
+                sys.exit(100)
+            print("W: Some index files failed to download. They have been ignored, or old ones used instead.")
     elif args[0] == "-s" and args[1] == "install":
         for line in plan["simulated_install"]:
             print(line)
@@ -213,6 +223,68 @@ def test_a_version_missing_from_the_index_fails_the_plan(sim):
     proc = sim.run("-v", VERSION)
     assert proc.returncode == 2
     assert "version %s not found for any package" % VERSION in proc.stdout
+
+
+@pytest.mark.parametrize("unavailable, extra, installed", [
+    ("openssh-sftp-server", [], []),
+    ("openssh-common", [], []),
+    ("openssh-client-gssapi", ["openssh-client-gssapi"], ["ii  openssh-client-gssapi=%s" % INSTALLED]),
+    ("openssh-tests", ["openssh-tests"], ["iF  openssh-tests=%s" % INSTALLED]),
+], ids=["installed-of-the-set", "not-yet-installed-of-the-set", "installed-extra", "half-configured-extra"])
+def test_a_package_of_the_set_or_installed_here_without_the_version_fails_the_plan(
+        sim, tmp_path, unavailable, extra, installed):
+    # The install would leave it on its old version beside the new ones, or leave
+    # out a package the new ones need, so nothing is simulated or saved.
+    packages = SET + extra
+    sim.plan["available"] = [p for p in packages if p != unavailable]
+    sim.plan["installed"] += installed
+    sim.plan["simulated_install"] = [_inst(p) for p in sim.plan["available"]]
+    dest = tmp_path / "debs"
+    dest.mkdir(mode=0o700)
+    proc = sim.run("-v", VERSION, "-p", " ".join(packages), "-d", str(dest))
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    named = [line for line in proc.stdout.splitlines()
+             if line.startswith("== NOT available at %s" % VERSION)]
+    assert len(named) == 1 and named[0].split(":")[-1].split() == [unavailable], proc.stdout
+    assert "RESULT rc=2" in proc.stdout
+    calls = sim.log.read_text().splitlines()
+    assert not [c for c in calls if c.startswith(("apt-get -s install", "apt-get download"))]
+    assert list(dest.iterdir()) == []
+
+
+def test_a_name_neither_installed_here_nor_of_the_set_is_left_out(sim, tmp_path):
+    # A host and the backport may both lack these; a package removed with its
+    # configuration kept counts as not installed.
+    optional = ["openssh-client-gssapi", "openssh-server-gssapi", "openssh-tests", "ssh"]
+    sim.plan["installed"].append("rc  ssh=%s" % INSTALLED)
+    dest = tmp_path / "debs"
+    dest.mkdir(mode=0o700)
+    proc = sim.run("-v", VERSION, "-p", " ".join(SET + optional), "-d", str(dest))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    left = [line for line in proc.stdout.splitlines() if line.startswith("== left out")]
+    assert len(left) == 1 and left[0].split(":")[-1].split() == optional, proc.stdout
+    simulated = [line for line in sim.log.read_text().splitlines()
+                 if line.startswith("apt-get -s install")]
+    assert simulated == ["apt-get -s install " + " ".join("%s=%s" % (p, VERSION) for p in SET)]
+    assert sorted(p.name for p in (dest / "1_10.6p2-1-bpo13+1").glob("*.deb")) == sorted(
+        "%s_1%%3a10.6p2-1~bpo13+1_amd64.deb" % p for p in SET)
+
+
+@pytest.mark.parametrize("failure", ["unsigned", "transient"])
+def test_a_failed_index_update_is_an_apt_error_and_no_check_runs(sim, tmp_path, failure):
+    # The copies start without indexes, so a source that failed to update, even
+    # transiently, would be missing from every check that follows.
+    sim.plan["update"] = failure
+    dest = tmp_path / "debs"
+    dest.mkdir(mode=0o700)
+    proc = sim.run("-v", VERSION, "-d", str(dest))
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+    assert "RESULT rc=3" in proc.stdout
+    assert "# host apt state manifest after" in proc.stdout
+    calls = sim.log.read_text().splitlines()
+    assert "apt-get update --error-on=any" in calls
+    assert not [c for c in calls if c.startswith(("apt-cache show", "apt-get -s", "apt-get download"))]
+    assert list(dest.iterdir()) == []
 
 
 def test_another_backport_in_a_routine_upgrade_fails_the_plan(sim):

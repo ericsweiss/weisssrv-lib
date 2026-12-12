@@ -252,8 +252,11 @@ run never overlap. The no-argument and `--packages-only` modes refuse while
 downgrade; `--record` does not look at it (the package step refuses an armed
 timer before it records). Past their refusals they write the start mark
 `/var/lib/weisssrv/openssh-debs/rollback-started`, and they disable the package
-revert timer only after step 5 has verified, so a run that is cut, killed or
-lost to a reboot leaves the timer armed to run once more.
+revert timer only after step 5 has verified, so a run the step or a hand
+started that is cut, killed or lost to a reboot leaves the timer armed to run
+once more. The timer's own run does not repeat: its service disables the timer
+before the script starts, so a rollback that keeps failing cannot run again at
+every boot.
 
 The restart in step 1 resets `ssh.service` and, ignoring the result where the
 unit is not loaded, `ssh.socket`. It restarts `ssh.service` when `ssh.socket`
@@ -302,12 +305,23 @@ manifest of `/etc/apt`, `/var/lib/apt`, `/var/cache/apt`, `/var/log/apt` and
 `/var/lib/dpkg` before and after proves the host's own apt state unchanged. It
 runs as root or unprivileged; `-k` keeps the temporary directory.
 
+The copies start without indexes, so the update runs with `--error-on=any`: a
+source that fails to update, even transiently, ends the run before any check,
+which would otherwise see the other sources only (the host's apt state is still
+compared). The four OpenSSH packages
+move together, so a name of `PKGS` without `VERSION` fails the plan, and is
+named, when it is one of the four or is installed on the host (in any state but
+not-installed or config-files): installing the rest would leave mixed versions
+or a missing dependency, so nothing is then simulated or downloaded. Any other
+name without `VERSION`, such as a GSS-API variant, `openssh-tests` or `ssh` on
+a host that lacks it, is left out and listed.
+
 | Exit | Meaning |
 |---|---|
 | 0 | the install changes only the set, no other backport would follow in an upgrade, and the host's apt state is unchanged |
 | 1 | the host's apt state changed during the run (a concurrent apt run can cause this) |
-| 2 | the plan is not as expected: the version is missing, another package would change, or another backport would follow |
-| 3 | usage, apt or download error |
+| 2 | the plan is not as expected: the version is missing for every package, for one of the four or for a package installed on the host, another package would change, or another backport would follow |
+| 3 | usage error, a failed index update, or an apt or download error |
 
 ### cloud-init host key guard (`tasks_from: ssh-host-key-guard`)
 
