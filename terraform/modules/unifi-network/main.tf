@@ -16,6 +16,15 @@ locals {
       hide                 = w.hide
       bands                = w.bands
       passphrase_version   = w.passphrase_version
+      # Unset, both follow `wpa3` alone: transition mode, and PMF optional
+      # under WPA3 or disabled under WPA2.
+      wpa3_mode = w.wpa3 ? coalesce(w.wpa3_mode, "transition") : null
+      pmf_mode = (
+        w.pmf_mode != null ? w.pmf_mode
+        : !w.wpa3 ? "disabled"
+        : coalesce(w.wpa3_mode, "transition") == "only" ? "required"
+        : "optional"
+      )
     }
   })
 
@@ -289,9 +298,9 @@ resource "unifi_wlan" "this" {
   # disabled while it is on.
   wpa3 = {
     support    = each.value.wpa3
-    transition = each.value.wpa3
+    transition = each.value.wpa3_mode == "transition"
   }
-  pmf_mode = each.value.wpa3 ? "optional" : "disabled"
+  pmf_mode = each.value.pmf_mode
 
   # Optional+Computed: a null writes nothing and the console owns the band set;
   # a list is terraform-owned and re-asserted on every apply (README).

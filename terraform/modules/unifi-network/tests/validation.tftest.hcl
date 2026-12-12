@@ -1945,6 +1945,203 @@ run "rejects_a_fractional_passphrase_version" {
 }
 
 # ---------------------------------------------------------------------------
+# WPA3 mode and PMF: unset, both follow `wpa3` alone, so an existing entry
+# plans unchanged; set, WPA3-only needs PMF required and WPA2 takes no WPA3 mode.
+
+run "wpa3_mode_and_pmf_mode_unset_keep_the_wpa3_mapping" {
+  command = plan
+
+  variables {
+    wlans = {
+      iot = {
+        ssid       = "example-iot"
+        network    = "iot"
+        passphrase = "iot-passphrase"
+        wpa3       = false
+      }
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      unifi_wlan.this["iot"].wpa3.support == false
+      && unifi_wlan.this["iot"].wpa3.transition == false
+      && unifi_wlan.this["iot"].pmf_mode == "disabled"
+      && unifi_wlan.this["guest"].wpa3.support == true
+      && unifi_wlan.this["guest"].wpa3.transition == true
+      && unifi_wlan.this["guest"].pmf_mode == "optional"
+    )
+    error_message = "With wpa3_mode and pmf_mode unset, wpa3 = false must stay WPA2 with PMF disabled and wpa3 = true transition mode with PMF optional."
+  }
+}
+
+run "wpa3_only_drops_transition_and_requires_pmf" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        wpa3_mode  = "only"
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      unifi_wlan.this["guest"].wpa3.support == true
+      && unifi_wlan.this["guest"].wpa3.transition == false
+      && unifi_wlan.this["guest"].pmf_mode == "required"
+    )
+    error_message = "wpa3_mode = \"only\" must turn transition off and default PMF to required."
+  }
+}
+
+run "transition_mode_takes_pmf_required" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        wpa3_mode  = "transition"
+        pmf_mode   = "required"
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      unifi_wlan.this["guest"].wpa3.transition == true
+      && unifi_wlan.this["guest"].pmf_mode == "required"
+    )
+    error_message = "An explicit pmf_mode must reach the WLAN unchanged."
+  }
+}
+
+run "wpa2_takes_pmf_optional" {
+  command = plan
+
+  variables {
+    wlans = {
+      iot = {
+        ssid       = "example-iot"
+        network    = "iot"
+        passphrase = "iot-passphrase"
+        wpa3       = false
+        pmf_mode   = "optional"
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      unifi_wlan.this["iot"].wpa3.support == false
+      && unifi_wlan.this["iot"].pmf_mode == "optional"
+    )
+    error_message = "A WPA2 WLAN must accept PMF optional."
+  }
+}
+
+# WPA3-SAE requires management-frame protection: with no WPA2 fallback, PMF
+# optional or disabled is a contradiction.
+run "rejects_wpa3_only_without_pmf_required" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        wpa3_mode  = "only"
+        pmf_mode   = "optional"
+      }
+    }
+  }
+
+  expect_failures = [var.wlans]
+}
+
+run "rejects_pmf_disabled_under_wpa3" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        pmf_mode   = "disabled"
+      }
+    }
+  }
+
+  expect_failures = [var.wlans]
+}
+
+run "rejects_a_wpa3_mode_on_a_wpa2_wlan" {
+  command = plan
+
+  variables {
+    wlans = {
+      iot = {
+        ssid       = "example-iot"
+        network    = "iot"
+        passphrase = "iot-passphrase"
+        wpa3       = false
+        wpa3_mode  = "only"
+      }
+    }
+  }
+
+  expect_failures = [var.wlans]
+}
+
+run "rejects_an_unknown_wpa3_mode" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        wpa3_mode  = "enterprise"
+      }
+    }
+  }
+
+  expect_failures = [var.wlans]
+}
+
+run "rejects_an_unknown_pmf_mode" {
+  command = plan
+
+  variables {
+    wlans = {
+      guest = {
+        ssid       = "example-guest"
+        network    = "guest"
+        passphrase = "guest-passphrase"
+        pmf_mode   = "mandatory"
+      }
+    }
+  }
+
+  expect_failures = [var.wlans]
+}
+
+# ---------------------------------------------------------------------------
 # mDNS reflection scope: the site setting carries the mode, every network's
 # own flag is derived from the list, and the list has to name real networks.
 
