@@ -1,0 +1,137 @@
+---
+# Attended entry point, reached only through tasks_from: keeps every SSH host
+# key of a cloud-init guest across an instance change, after refusing a
+# cicustom snippet that would override the guard. Details: the role README.
+
+- name: Assert this attended run applies to this host alone
+  ansible.builtin.assert:
+    that:
+      - base_attended_apply | bool
+      - base_attended_hosts is sequence
+      - base_attended_hosts is not string
+      - base_attended_hosts is not mapping
+      - inventory_hostname in base_attended_hosts
+      - ansible_play_batch == [inventory_hostname]
+    fail_msg: >-
+      {{ inventory_hostname }}: an attended step runs only with
+      base_attended_apply true, on a host listed in base_attended_hosts, one
+      host per batch (serial: 1). Nothing was changed.
+    quiet: true
+
+- name: Assert the guest's Proxmox node and VM id are named
+  ansible.builtin.assert:
+    that:
+      - base_ssh_host_key_guard_node is string
+      - base_ssh_host_key_guard_node | length > 0
+      - base_ssh_host_key_guard_vmid | string is match('^[1-9][0-9]*$')
+    fail_msg: >-
+      base_ssh_host_key_guard_node (the inventory name of the node that holds
+      this guest) and base_ssh_host_key_guard_vmid (its VM id) name where the
+      cicustom snippets are read. Nothing was changed.
+    quiet: true
+
+- name: Read the installed cloud-init version
+  ansible.builtin.command:
+    argv: [cloud-init, --version]
+  register: _base_ssh_guard_cloud_init
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Assert cloud-init is installed to read the guard
+  ansible.builtin.assert:
+    that:
+      - _base_ssh_guard_cloud_init.rc == 0
+    fail_msg: >-
+      cloud-init is not installed on {{ inventory_hostname }}, so no instance
+      change can replace its host keys and there is nothing to guard.
+    quiet: true
+
+- name: Read this guest's SMBIOS UUID
+  ansible.builtin.slurp:
+    src: /sys/class/dmi/id/product_uuid
+  register: _base_ssh_guard_uuid
+  failed_when: false
+  check_mode: false
+
+# The VM id is proven to be this guest by the smbios1 uuid of the same config
+# (exit 4). User and vendor data both override cloud.cfg.d, so a snippet of
+# either kind naming either option undoes the guard (exit 3, unreadable too).
+- name: Read the guest's cicustom snippets on its node
+  ansible.builtin.shell: |
+    set -euo pipefail
+    config="$(qm config {{ base_ssh_host_key_guard_vmid | string | quote }})"
+    guest={{ _base_ssh_guard_uuid.content | default('') | b64decode | trim | lower | quote }}
+    uuid=""
+    smbios="$(sed -n 's/^smbios1: //p' <<<"$config")"
+    for field in ${smbios//,/ }; do
+      case "$field" in
+        uuid=*) uuid="${field#uuid=}" ;;
+      esac
+    done
+    if [ -z "$uuid" ] || [ -z "$guest" ] || [ "${uuid,,}" != "$guest" ]; then
+      echo "its smbios1 uuid is '${uuid:-none}' and this guest's is '${guest:-none}'"
+      exit 4
+    fi
+    custom="$(sed -n 's/^cicustom: //p' <<<"$config")"
+    if [ -z "$custom" ]; then
+      echo "no cicustom snippets"
+      exit 0
+    fi
+    found=0
+    for part in ${custom//,/ }; do
+      case "$part" in
+        user=* | vendor=*) ;;
+        *) continue ;;
+      esac
+      path="$(pvesm path "${part#*=}")"
+      if [ ! -r "$path" ]; then
+        echo "${part%%=*} snippet $path cannot be read"
+        found=1
+      elif grep -nE 'ssh_deletekeys|ssh_genkeytypes' "$path"; then
+        echo "${part%%=*} snippet $path sets a host key option"
+        found=1
+      fi
+    done
+    [ "$found" = 0 ] || exit 3
+    echo "no cicustom snippet sets a host key option"
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ base_ssh_host_key_guard_node }}"
+  register: _base_ssh_guard_snippets
+  changed_when: false
+  failed_when: _base_ssh_guard_snippets.rc not in [0, 3, 4]
+  check_mode: false
+
+- name: Refuse a VM id that does not name this guest
+  ansible.builtin.assert:
+    that:
+      - _base_ssh_guard_snippets.rc != 4
+    fail_msg: >-
+      VM {{ base_ssh_host_key_guard_vmid }} on {{ base_ssh_host_key_guard_node }}
+      is not this guest: {{ _base_ssh_guard_snippets.stdout_lines | join(' / ') }}.
+      Its snippets would prove nothing here; name the guest's own node and VM
+      id. Nothing was changed.
+    quiet: true
+
+- name: Refuse a cicustom snippet that sets the host key options
+  ansible.builtin.assert:
+    that:
+      - _base_ssh_guard_snippets.rc == 0
+    fail_msg: >-
+      VM {{ base_ssh_host_key_guard_vmid }} on {{ base_ssh_host_key_guard_node }}:
+      {{ _base_ssh_guard_snippets.stdout_lines | join(' / ') }}. User or vendor
+      data overrides the guard; remove the option from the snippet first.
+      Nothing was changed.
+    quiet: true
+
+- name: Install the cloud-init host key guard
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-weisssrv-keep-ssh-host-keys.cfg
+    content: |
+      #cloud-config
+      ssh_deletekeys: false
+    owner: root
+    group: root
+    mode: "0644"
+    validate: cloud-init schema --config-file %s

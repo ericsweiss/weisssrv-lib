@@ -98,8 +98,8 @@
   # reflect the pre-run config.
   when: not ansible_check_mode
 
-# sshd -T normalizes PermitRootLogin "prohibit-password" to "without-password"
-# in its output, so compare against the normalized form.
+# sshd -T prints PermitRootLogin prohibit-password as without-password before
+# OpenSSH 10.1 and as prohibit-password from 10.1, so either spelling passes.
 - name: Confirm key hardening directives reflect the intended values
   ansible.builtin.assert:
     that:
@@ -116,7 +116,7 @@
   vars:
     _sshd_effective: "{{ base_sshd_effective_config.stdout | lower }}"
     _want_pwauth: "{{ base_ssh_password_authentication | ternary('yes', 'no') }}"
-    _want_rootlogin: "{{ base_ssh_permit_root_login_effective | replace('prohibit-password', 'without-password') }}"
+    _want_rootlogin: "{{ base_ssh_permit_root_login_effective | regex_replace('^(prohibit|without)-password$', '(prohibit|without)-password') }}"
   when: not ansible_check_mode
 
 - name: Ensure SSH service is enabled and running

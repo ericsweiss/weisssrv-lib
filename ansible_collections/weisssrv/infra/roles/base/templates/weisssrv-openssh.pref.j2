@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+Package: {{ base_openssh_packages | join(' ') }}
+Pin: version {{ base_openssh_backport_version }}
+Pin-Priority: 990
+
+Package: {{ (base_openssh_packages + ['openssh-client-gssapi', 'openssh-server-gssapi']) | unique | join(' ') }}
+Pin: release n={{ base_openssh_backports_suite }}
+Pin-Priority: -1

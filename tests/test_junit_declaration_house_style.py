@@ -46,6 +46,19 @@ CASES = {
         "Fail when the deb822 sources file is absent": 1,
         "Assert the sources file carries a Components line to rewrite": 1,
     },
+    "base/default": {
+        # Verify-driven throughout. The package step and the guard, each for
+        # another host and without the apply switch.
+        "Assert this attended run applies to this host alone": 4,
+        # The image's package hook, each revert timer armed, a rollback not accepted.
+        "Refuse the install over a backport, with a revert armed or a package hook": 4,
+        "Assert cloud-init is installed to read the guard": 1,
+        # A user snippet with each option, a vendor snippet, an unreadable one.
+        "Refuse a cicustom snippet that sets the host key options": 4,
+        # Another guest's smbios1 uuid, then none.
+        "Refuse a VM id that does not name this guest": 2,
+        "Refuse the rollback before step 1": 1,
+    },
     "compose_app/default": {
         # The broken candidate, then the partial sites-enabled merge.
         "Validate the candidate against the merged nginx configuration": 2,

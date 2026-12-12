@@ -1,0 +1,9 @@
+# Negative cases this scenario drives on purpose; job status is the arbiter.
+# CI's sanitize-junit step downgrades EXACTLY these names, and ` ::<n>` is
+# hosts x cases.
+Assert this attended run applies to this host alone ::4
+Refuse the install over a backport, with a revert armed or a package hook ::4
+Assert cloud-init is installed to read the guard
+Refuse a cicustom snippet that sets the host key options ::4
+Refuse a VM id that does not name this guest ::2
+Refuse the rollback before step 1

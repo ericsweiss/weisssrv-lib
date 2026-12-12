@@ -1,0 +1,19 @@
+---
+# base until the consumers pin the release that adds its attended entry points.
+# The site inputs the hardening template reads stay unset, as at the base tag.
+role: base
+base_ref: v0.30.2
+unset: [admin_email, ssh_port, ssh_password_authentication, ssh_permit_root_login, ssh_pubkey_authentication]
+templates:
+  - src: sshd-hardening.conf.j2
+  - src: jail.local.j2
+    vars: {base_is_container: false}
+  - src: jail.local.j2
+    vars: {base_is_container: true}
+  - src: proxmox.conf.j2
+allow:
+- subject: main flow
+  lines:
+  - '-  {"ansible.builtin.assert": {"fail_msg": "sshd -T does not reflect the intended hardening. Another sshd_config.d drop-in (e.g. 50-cloud-init.conf) likely sets a conflicting value that sorts ahead of 00-hardening.conf.", "success_msg": "SSH hardening is effective in the merged sshd config", "that": ["_sshd_effective is search(''(?m)^passwordauthentication '' ~ _want_pwauth ~ ''$'')", "_sshd_effective is search(''(?m)^permitrootlogin '' ~ _want_rootlogin ~ ''$'')", "(_sshd_effective | regex_findall(''(?m)^port\\\\s+\\\\S+$'') | unique) == [''port '' ~ (base_ssh_port | string)]"]}, "file": "tasks/ssh.yml", "name": "Confirm key hardening directives reflect the intended values", "vars": {"_sshd_effective": "{{ base_sshd_effective_config.stdout | lower }}", "_want_pwauth": "{{ base_ssh_password_authentication | ternary(''yes'', ''no'') }}", "_want_rootlogin": "{{ base_ssh_permit_root_login_effective | replace(''prohibit-password'', ''without-password'') }}"}, "when": "not ansible_check_mode"}'
+  - '+  {"ansible.builtin.assert": {"fail_msg": "sshd -T does not reflect the intended hardening. Another sshd_config.d drop-in (e.g. 50-cloud-init.conf) likely sets a conflicting value that sorts ahead of 00-hardening.conf.", "success_msg": "SSH hardening is effective in the merged sshd config", "that": ["_sshd_effective is search(''(?m)^passwordauthentication '' ~ _want_pwauth ~ ''$'')", "_sshd_effective is search(''(?m)^permitrootlogin '' ~ _want_rootlogin ~ ''$'')", "(_sshd_effective | regex_findall(''(?m)^port\\\\s+\\\\S+$'') | unique) == [''port '' ~ (base_ssh_port | string)]"]}, "file": "tasks/ssh.yml", "name": "Confirm key hardening directives reflect the intended values", "vars": {"_sshd_effective": "{{ base_sshd_effective_config.stdout | lower }}", "_want_pwauth": "{{ base_ssh_password_authentication | ternary(''yes'', ''no'') }}", "_want_rootlogin": "{{ base_ssh_permit_root_login_effective | regex_replace(''^(prohibit|without)-password$'', ''(prohibit|without)-password'') }}"}, "when": "not ansible_check_mode"}'
+  reason: sshd prints prohibit-password from OpenSSH 10.1, so the root-login assert accepts either spelling

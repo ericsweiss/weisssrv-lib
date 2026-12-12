@@ -44,6 +44,11 @@ leaves systemd degraded. It turns unattended-upgrades off on every guest and
 container, writing the `20auto-upgrades` knobs even when the package is absent.
 NIC offloads belong to `weisssrv.infra.nic_tuning`.
 
+**Attended steps.** Two further entry points change a host's OpenSSH package
+and its cloud-init host keys. Nothing in the role's main flow reaches them, and
+each acts only when a run that names the host asks for it; see
+[Attended steps](#attended-steps).
+
 ## Configuration
 
 ### Required Variables
@@ -125,6 +130,201 @@ input, so a site can set either name.
 | `base_skip_dns_config` | Skip `/etc/resolv.conf` management | `false` |
 | `base_skip_timezone_config` | Skip the timezone | `false` |
 | `base_skip_sudoers_validation` | Skip `visudo -cf` on the admin sudoers file | `false` |
+| `base_attended_apply` | Lets an attended entry point act; every one refuses while it is false | `false` |
+| `base_attended_hosts` | The hosts the attended run names; an entry point refuses any other host | `[]` |
+| `base_openssh_package_state` | `backports` or `distro` for `tasks_from: openssh-package` | `""` (refused) |
+| `base_openssh_backport_version` | The approved backports version, for example `1:10.6p2-1~bpo13+1` | `""` (refused for `backports`) |
+| `base_openssh_packages` | The packages the step saves, installs, holds and pins | `openssh-client`, `openssh-server`, `openssh-sftp-server`, `openssh-common` |
+| `base_openssh_backports_uri` | Archive the backports source names | `http://deb.debian.org/debian` |
+| `base_openssh_backports_suite` | Backports suite of the source and of the negative pin; `backports` refuses one that names no codename | `<distribution codename>-backports` (from gathered facts) |
+| `base_openssh_backports_keyring` | `Signed-By` keyring of the backports source | `/usr/share/keyrings/debian-archive-keyring.gpg` |
+| `base_openssh_package_revert_seconds` | Delay of the package revert timer | `600` |
+| `base_ssh_host_key_guard_node` | Inventory name of the Proxmox node holding the guest, for `tasks_from: ssh-host-key-guard` | `""` (refused) |
+| `base_ssh_host_key_guard_vmid` | The guest's VM id on that node | `""` (refused) |
+
+## Attended steps
+
+`tasks/openssh-package.yml` and `tasks/ssh-host-key-guard.yml` are entry points
+for an attended playbook (`include_role` with `tasks_from`). No deploy path
+calls them, and every new input defaults to off, so a normal run of the role
+writes none of their files. Each starts with the same refusal: it acts only
+with `base_attended_apply: true`, on a host listed in `base_attended_hosts`, and
+with that host alone in its batch (`serial: 1`). The package step refuses check
+mode (`weisssrv-apt-sim` is its dry run); the guard's check mode reads the
+snippets and reports the file it would write.
+
+```yaml
+- name: Move OpenSSH on one named host
+  hosts: "{{ target }}"
+  serial: 1
+  tasks:
+    - name: Run the OpenSSH package step
+      ansible.builtin.include_role:
+        name: weisssrv.infra.base
+        tasks_from: openssh-package
+      vars:
+        base_attended_apply: true
+        base_attended_hosts: "{{ target.split(',') }}"
+        base_openssh_package_state: backports
+        base_openssh_backport_version: "1:10.6p2-1~bpo13+1"
+```
+
+### OpenSSH package step (`tasks_from: openssh-package`)
+
+`backports` moves the host to the approved backport, in this order, which keeps
+a routine `apt-get upgrade` from ever installing the backport by itself:
+
+1. Refuses unless the host runs its distribution's OpenSSH, neither
+   `weisssrv-ssh-revert.timer` nor `weisssrv-openssh-rollback.timer` is enabled,
+   no package rollback or install is running (its units, or the rollback
+   script's lock), no rollback has run since the `distro` state last accepted
+   one (the start mark below), and `/usr/sbin/policy-rc.d` is absent (it would
+   stop the package scripts restarting sshd). Installs `/usr/local/sbin/weisssrv-apt-sim` and runs it:
+   the install is simulated, and the backport set and the installed set are
+   downloaded, checked by apt against the signed index, into
+   `/var/lib/weisssrv/openssh-debs/<version>/` (root, 0700, with a
+   `SHA256SUMS` each, exposed as `base_openssh_package_saved`). Installs
+   `/usr/local/sbin/weisssrv-openssh-rollback`, records the installed version and
+   the listener's banner as its target, and arms the package revert timer
+   (`weisssrv-openssh-rollback.timer`, enabled under `timers.target`, so it also
+   fires after a reboot; `base_openssh_package_revert_seconds`).
+2. Installs the saved backport files with the archive sources off for that one
+   command (`Dir::Etc::SourceList=/dev/null`, an empty `SourceParts`), as the
+   transient unit `weisssrv-openssh-install` on the host, so a dropped session
+   cannot interrupt dpkg, and polls the unit until it ends.
+3. Confirms the install unit succeeded, the backport is installed and
+   `ssh.service` was restarted by the package scripts. On any failure in 2 or
+   3 it starts the rollback script at once as the transient unit
+   `weisssrv-openssh-rollback-run`, polls it and stops with its result; while
+   the install unit is still running it starts nothing and leaves the timer to
+   roll back. Otherwise it stops with the timer still armed and
+   `base_openssh_package_pending_cancel` set: the attended run proves a
+   brand-new login (no shared connection) and cancels the timer from it
+   (`systemctl disable --now`, `daemon-reload`, `is-enabled` not `enabled`).
+
+Run again on a host already on the approved version, the step does 4 and 5.
+It refuses while either timer is enabled, while a package rollback or install
+is running, once a rollback has started since the target was recorded (the
+timer disables itself when it fires, so its run leaves the start mark
+`/var/lib/weisssrv/openssh-debs/rollback-started` instead), and on a host
+without the rollback script, its target and the saved `openssh-server` package
+of the version the target records (a backport installed some other way would
+be held and pinned with no way back).
+
+4. Holds `base_openssh_packages`.
+5. Writes `/etc/apt/preferences.d/weisssrv-openssh` (the approved version at
+   990, every other version from the backports suite at -1, the GSSAPI
+   variants included), then `/etc/apt/sources.list.d/weisssrv-openssh-backports.sources`.
+   A failure here removes both files again, so no host keeps the source and the
+   preferences without the held package.
+
+`distro` returns the host to the recorded distribution version. It refuses
+while `weisssrv-ssh-revert.timer` is enabled, while
+`/etc/ssh/sshd_config.d/20-weisssrv-pqsig.conf` exists (removing it and
+restarting sshd is the attended run's own first step, under its sshd revert),
+or without the rollback script and its target. It then starts
+`weisssrv-openssh-rollback --packages-only` on the host as the transient unit
+`weisssrv-openssh-rollback-run`, so a dropped session cannot stop it halfway,
+and polls the unit until it ends. A host already on a distribution version
+(not a backport), with neither apt file and no OpenSSH hold, is left alone, so
+a security update made after the rollback is never replaced by the saved one.
+Once the host is back it clears the start mark: a rollback the run did not ask
+for (the timer's, the install's own, or one through the hypervisor) blocks
+`backports` until a `distro` run has accepted it.
+
+### `weisssrv-openssh-rollback`
+
+Run by the package revert timer, by the step above, or by hand as root when SSH
+itself is down (for example `pct exec <id> -- /usr/local/sbin/weisssrv-openssh-rollback`
+or `qm guest exec <id> --timeout 900 -- …` from the hypervisor). It works from
+the saved files only, so it needs neither the archive nor the network.
+
+| Invocation | Does |
+|---|---|
+| no argument | 1 removes `20-weisssrv-pqsig.conf`, recreates `/run/sshd`, runs `sshd -t` and restarts sshd; 2 removes the preferences and the source; 3 releases the OpenSSH holds; 4 installs the saved distribution packages with the archive sources off and `--allow-downgrades`; 5 verifies |
+| `--packages-only` | 2 to 5, after the caller did 1; refused while `20-weisssrv-pqsig.conf` exists |
+| `--record` | Writes the target (`/var/lib/weisssrv/openssh-debs/rollback-target`: the installed version and the listener's banner) and clears the start mark; refused for a backports version or without a saved `openssh-server` package |
+
+Every mode takes the lock `/run/lock/weisssrv-openssh-rollback` first and
+refuses while another run holds it, so the timer, the package step and a hand
+run never overlap. The no-argument and `--packages-only` modes refuse while
+`weisssrv-ssh-revert.timer` is enabled, so no sshd revert can land after the
+downgrade; `--record` does not look at it (the package step refuses an armed
+timer before it records). Past their refusals they write the start mark
+`/var/lib/weisssrv/openssh-debs/rollback-started`, and they disable the package
+revert timer only after step 5 has verified, so a run that is cut, killed or
+lost to a reboot leaves the timer armed to run once more.
+
+The restart in step 1 resets `ssh.service` and, ignoring the result where the
+unit is not loaded, `ssh.socket`. It restarts `ssh.service` when `ssh.socket`
+is not enabled, is active, or `/var/lib/weisssrv/ssh-listener-standalone`
+exists; otherwise it stops `ssh.service` and starts `ssh.socket`, then
+`ssh.service`. It never restarts `ssh.socket` under a running service and never
+names `sshd.service`. A failed restart there does not stop the downgrade, which
+is what repairs a sshd that dies at start. When `sshd -t` fails, the run stops
+before any package change unless a backport is installed and nothing answers
+on `127.0.0.1`: a backport binary that cannot even check its configuration is
+what the downgrade repairs, so the run goes on without a restart, and a
+listener that is up is never touched.
+
+Before step 4, a dpkg run that was interrupted (`dpkg --audit` reports
+packages, or `/var/lib/dpkg/updates` holds files) is completed with
+`dpkg --configure -a`, since apt refuses every install until then; the install
+waits up to 120 s for the dpkg lock. A distribution version above the recorded
+one (a security update made after an earlier rollback) is kept, and step 5
+then expects that version and its own banner. After step 4, a host whose
+`ssh.socket` is enabled, inactive and not recorded standalone gets the restart
+rule once more, because the package scripts leave the socket inactive and
+`ssh.service` standalone. Step 5 requires the expected version installed, a
+candidate that is not a backport, a security suite in the version table, no
+OpenSSH hold, and the expected banner on `127.0.0.1` at sshd's port; a listener
+that does not answer is restarted once. Output goes to stdout and, outside
+systemd, the journal.
+
+| Exit | Meaning |
+|---|---|
+| 0 | rolled back and verified, or the target recorded |
+| 1 | a step or the verification failed; the log names it |
+| 2 | usage error |
+| 3 | refused; nothing was changed |
+
+### `weisssrv-apt-sim`
+
+`weisssrv-apt-sim -v VERSION [-p "PKGS"] [-d DIR] [-s SOURCES] [-r PREFS] [-k]`
+copies the host's apt sources, preferences and configuration into a temporary
+directory, adds the candidate source (`-s`, default the Debian backports suite)
+and preferences (`-r`, `@VERSION@` replaced; default the pin above) to the
+copies only, clears the update and dpkg hooks there, and has apt update,
+simulate the install of `PKGS` (default the four OpenSSH packages) at
+`VERSION`, and simulate a routine upgrade, all against the copies. `-d` also
+downloads that set and the installed OpenSSH set into `DIR/<version>/`. A
+manifest of `/etc/apt`, `/var/lib/apt`, `/var/cache/apt`, `/var/log/apt` and
+`/var/lib/dpkg` before and after proves the host's own apt state unchanged. It
+runs as root or unprivileged; `-k` keeps the temporary directory.
+
+| Exit | Meaning |
+|---|---|
+| 0 | the install changes only the set, no other backport would follow in an upgrade, and the host's apt state is unchanged |
+| 1 | the host's apt state changed during the run (a concurrent apt run can cause this) |
+| 2 | the plan is not as expected: the version is missing, another package would change, or another backport would follow |
+| 3 | usage, apt or download error |
+
+### cloud-init host key guard (`tasks_from: ssh-host-key-guard`)
+
+On a cloud-init guest whose instance id changes, cloud-init deletes every
+`/etc/ssh/ssh_host_*key*` and regenerates only its default types. The step
+writes `/etc/cloud/cloud.cfg.d/99-weisssrv-keep-ssh-host-keys.cfg`
+(`#cloud-config`, `ssh_deletekeys: false`), validated with
+`cloud-init schema --config-file` before it is moved into place, and restarts
+nothing. User data and vendor data override that file, so it first reads the
+guest's `cicustom` snippets on its Proxmox node (`qm config`, `pvesm path`,
+read-only) and refuses if a user or vendor snippet names `ssh_deletekeys` or
+`ssh_genkeytypes`, or cannot be read. The same `qm config` read proves the VM
+id is this guest: its `smbios1` uuid must equal the guest's
+`/sys/class/dmi/id/product_uuid` (case aside), and the step refuses when they
+differ or either is missing. It also refuses a host without cloud-init.
+The guard keeps host keys only; the keys cloud-init gives accounts are a
+separate matter.
 
 ## Dependencies
 
