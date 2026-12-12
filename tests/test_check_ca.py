@@ -605,6 +605,8 @@ def test_a_leaf_outside_its_profile_is_refused(tree, pki, capsys, kwargs, needle
     rc, out, _ = tree.run(capsys)
     assert rc == 1
     assert "web: %s" % needle in out, out
+    # Its issuing CA is still found by its signature alone, outside the profile as it is.
+    assert "its signature verifies under" not in out, out
 
 
 def test_a_leaf_with_name_constraints_is_refused(tree, pki, capsys):
@@ -651,6 +653,23 @@ def test_extensions_outside_the_issuing_profile_are_refused(tree, pki, capsys):
     assert "issuing-1: carries extensions outside the issuing profile: " \
         "X509v3 CRL Distribution Points, X509v3 Inhibit Any Policy, X509v3 Policy Constraints" \
         in out, out
+
+
+@pytest.mark.parametrize("extension, code", [("subjectKeyIdentifier", 86),
+                                             ("authorityKeyIdentifier", 85)])
+def test_an_issuing_ca_without_a_key_identifier_does_not_chain(tree, pki, capsys, extension,
+                                                               code):
+    """-x509_strict needs both on a CA below the root; a self-signed root may omit its
+    authority key identifier (RFC 5280 4.2.1.1), as this suite's root does."""
+    pki.issuing()
+    ext = ["%s = none" % extension if line.startswith(extension) else line
+           for line in issuing_ext()]
+    tree.files["issuing-1.pem"] = pki.cert(
+        "issuing-no-%s" % extension.lower(), pki.keys["issuing-1"], "Example Issuing", ext,
+        ISSUING_NC, issuer="root-1", not_after=datetime(2028, 7, 1), serial="0x07")
+    rc, out, _ = tree.run(capsys)
+    assert rc == 1
+    assert re.search(r"issuing-1: does not chain to root-1: error %d " % code, out), out
 
 
 @pytest.mark.parametrize("serial, size", [("0x2a", 1), ("0x7f" + "ab" * 13, 14)])
@@ -740,6 +759,15 @@ def test_an_issuing_ca_outliving_its_root_is_refused(pki):
     assert any("outlives its root" in f
                for f in mod.lifetime_findings(late, "issuing", None, root))
     assert not mod.lifetime_findings(issuing, "issuing", None, root)
+
+
+def test_an_issuing_ca_starting_before_its_root_is_refused(pki):
+    """Its 30 months sit inside the root's validity at the start as at the end."""
+    root = _cert(pki, pki.root())
+    early = dataclasses.replace(_cert(pki, pki.issuing()),
+                                not_before=root.not_before - timedelta(days=1))
+    assert "notBefore 2025-12-31 00:00:00Z is earlier than its root's (2026-01-01 00:00:00Z)" \
+        in mod.lifetime_findings(early, "issuing", None, root)
 
 
 def test_add_months_clamps_to_the_end_of_the_month():
@@ -857,6 +885,77 @@ def test_two_rows_holding_one_key_are_refused(tree, pki, capsys):
     assert "web-2: holds the same public key as web" in out, out
 
 
+# --- the issuing CA a leaf's last 30 days count from ---------------------------------------
+
+
+LATE = ("notAfter 2028-06-15 00:00:00Z is later than issuing-1's notAfter less 30 days "
+        "(2028-06-01 00:00:00Z)")
+
+
+def second_issuing(tree: Tree, pki: Pki, name: str = "issuing-0", key: str = "issuing-0") -> None:
+    """issuing-0: a second issuing CA under issuing-1's name, outliving it, as in a rotation.
+    It sorts first, so a choice by name alone takes it for every leaf of issuing-1."""
+    pki.issuing()
+    cert = pki.cert(name, pki.key(key, "ML-DSA-87"), "Example Issuing", issuing_ext(),
+                    ISSUING_NC, issuer="root-1", not_before=datetime(2027, 1, 1),
+                    not_after=datetime(2029, 7, 1), serial="0x05")
+    tree.list["cas"].append({"id": "issuing-0", "profile": "issuing", "issuer": "root-1",
+                             "cert": "issuing-0.pem", "name_constraints": copy.deepcopy(ISSUING_NC)})
+    tree.files["issuing-0.pem"] = cert
+
+
+def mid_rotation(tree: Tree, pki: Pki) -> None:
+    """web's row has moved to issuing-0 and holds its leaf; issuing-1's leaf may still serve."""
+    second_issuing(tree, pki)
+    tree.row("leaves", "web")["issuer"] = "issuing-0"
+    tree.files["leaves/web.pem"] = pki.leaf("web-next", issuer="issuing-0")
+
+
+def late_leaf(pki: Pki) -> Path:
+    """A leaf of issuing-1 inside issuing-1's last 30 days and well before issuing-0's."""
+    return pki.leaf("web-late", not_before=datetime(2028, 5, 1), not_after=datetime(2028, 6, 15))
+
+
+def test_a_secret_leaf_counts_its_last_30_days_from_the_ca_that_signed_it(tree, pki, capsys,
+                                                                          monkeypatch):
+    mid_rotation(tree, pki)
+    chain = late_leaf(pki).read_bytes() + pki.issuing().read_bytes()
+    items = [web_secret(pki, data={"tls.crt": chain, "tls.key": pki.keys["web-late"].read_bytes()}),
+             anchors_secret(pki)]
+    rc, out, _ = run_secrets(tree, items, capsys, monkeypatch)
+    assert rc == 1, out
+    assert "apps/web-tls: %s" % LATE in out, out
+
+
+def test_a_row_leaf_counts_its_last_30_days_from_the_ca_that_signed_it(tree, pki, capsys):
+    """The row names issuing-0, but its anchors also hold issuing-1, which signed it."""
+    second_issuing(tree, pki)
+    tree.row("leaves", "web").update(issuer="issuing-0", anchors=["root-1", "issuing-1"])
+    tree.files["leaves/web.pem"] = late_leaf(pki)
+    rc, out, _ = tree.run(capsys)
+    assert rc == 1, out
+    assert "web: %s" % LATE in out, out
+    assert "web: is signed by issuing-1, its row names issuing-0" in out, out
+
+
+def test_an_earlier_certificate_counts_its_last_30_days_from_the_ca_that_signed_it(tree, pki,
+                                                                                   capsys):
+    mid_rotation(tree, pki)
+    tree.files["leaves/old/web-late.pem"] = late_leaf(pki)
+    rc, out, _ = tree.run(capsys)
+    assert rc == 1, out
+    assert "leaves/old/web-late.pem: an earlier certificate of web: %s" % LATE in out, out
+
+
+def test_a_leaf_that_two_listed_cas_verify_is_refused(tree, pki, capsys, monkeypatch):
+    """issuing-1's key certified twice under one name: no signature tells which one issued it."""
+    second_issuing(tree, pki, name="issuing-0-again", key="issuing-1")
+    rc, out, _ = run_secrets(tree, [web_secret(pki), anchors_secret(pki)], capsys, monkeypatch)
+    assert rc == 1, out
+    assert "apps/web-tls: its signature verifies under each of issuing-0, issuing-1, so its " \
+        "issuing CA is ambiguous" in out, out
+
+
 # --- certificates under a listed CA that no row names --------------------------------------
 
 
@@ -950,6 +1049,27 @@ def test_a_pem_block_that_hides_a_certificate_is_refused(tree, pki, capsys, labe
     rc, out, _ = tree.run(capsys)
     assert rc == 1
     assert "leaves/old/hidden.pem: a PEM block labelled %r" % label in out, out
+
+
+def _cut(pem: bytes) -> bytes:
+    """The PEM without its END line."""
+    return pem.rstrip().rsplit(b"\n", 1)[0] + b"\n"
+
+
+@pytest.mark.parametrize("rel, followed", [
+    ("leaves/old/cut.pem", False), ("leaves/old/cut.pem", True), ("leaves/web.pem", True)])
+def test_a_certificate_block_without_its_end_line_exits_two(tree, pki, capsys, rel, followed):
+    """Followed by a whole block, OpenSSL reads the cut one and swallows the whole one, here a
+    classical certificate under the issuing CA, so neither may pass uninspected."""
+    data = _cut(pki.leaf().read_bytes())
+    if followed:
+        data += pki.leaf("stray-ec", "EC").read_bytes()
+    cut = pki.dir / ("cut-%s-%s.pem" % (rel.replace("/", "-"), followed))
+    cut.write_bytes(data)
+    tree.files[rel] = cut
+    rc, out, err = tree.run(capsys)
+    assert rc == 2, out
+    assert "a CERTIFICATE block without its END line" in err, err
 
 
 @pytest.mark.parametrize("label", ["X509 CERTIFICATE", "TRUSTED CERTIFICATE"])
@@ -1071,6 +1191,9 @@ def test_a_consumer_outside_the_repository_is_a_list_error(tree, capsys):
      "client: class third-party is for a client leaf"),
     (lambda lst: lst["leaves"][1].update(consumers=["manifests/web.yaml"]),
      "client: consumers need a key_location to look for"),
+    (lambda lst: lst.update(cas={}), "list: cas must be a list"),
+    (lambda lst: lst.update(leaves=""), "list: leaves must be a list"),
+    (lambda lst: lst.update(classical=None), "list: classical must be a list"),
 ])
 def test_a_malformed_list_exits_two(tree, capsys, mutate, needle):
     mutate(tree.list)
@@ -1180,6 +1303,7 @@ def test_a_foreign_consistent_pair_is_refused(tree, pki, capsys, monkeypatch):
     rc, out, _ = run_secrets(tree, items, capsys, monkeypatch)
     assert rc == 1
     assert re.search(r"apps/web-tls: does not chain to its anchors root-1", out), out
+    assert "apps/web-tls: its signature verifies under no listed issuing CA" in out, out
 
 
 def test_a_secret_leaf_outside_its_profile_is_refused(tree, pki, capsys, monkeypatch):
@@ -1303,6 +1427,35 @@ def test_a_trust_secret_holding_anything_else_is_refused(tree, pki, capsys, monk
                              monkeypatch)
     assert rc == 1
     assert "apps/ca-anchors: %s" % needle in out, out
+
+
+def test_a_secret_certificate_block_without_its_end_line_is_refused(tree, pki, capsys,
+                                                                   monkeypatch):
+    """OpenSSL reads the cut leaf and swallows the whole block after it, a second leaf on the
+    same key: the Secret holds two leaves, not the one the check would judge."""
+    pki.rogue()
+    second = pki.leaf("web-rogue-key", issuer="rogue", key=pki.keys["web"])
+    chain = _cut(pki.leaf().read_bytes()) + second.read_bytes() + pki.issuing().read_bytes()
+    items = [web_secret(pki, data={"tls.crt": chain, "tls.key": pki.keys["web"].read_bytes()}),
+             anchors_secret(pki)]
+    rc, out, _ = run_secrets(tree, items, capsys, monkeypatch)
+    assert rc == 1, out
+    assert "apps/web-tls: data key tls.crt holds bytes outside PEM blocks" in out, out
+
+
+@pytest.mark.parametrize("items", [
+    lambda p, bad: [web_secret(p, data={"tls.crt": bad}), anchors_secret(p)],
+    lambda p, bad: [web_secret(p), anchors_secret(p, p.root().read_bytes() + bad
+                                                   + p.keys["web"].read_bytes())],
+], ids=["leaf-without-a-key", "trust-file-with-a-key"])
+def test_an_unreadable_secret_certificate_beside_another_fault_exits_two(tree, pki, capsys,
+                                                                        monkeypatch, items):
+    """Another fault in the same Secret must not end its inspection before every certificate
+    is read: what could not be read exits 2, never 1."""
+    broken = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+    rc, out, err = run_secrets(tree, items(pki, broken), capsys, monkeypatch)
+    assert rc == 2, out
+    assert "OpenSSL cannot read the certificate" in err, err
 
 
 def test_a_secret_certificate_openssl_cannot_read_exits_two(tree, pki, capsys, monkeypatch):

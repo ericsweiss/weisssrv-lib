@@ -3222,7 +3222,11 @@ kubectl get secrets -A -o json | scripts/check-ca.py --list pki/ca/certs.yaml --
   authority key identifier, a serial of at least 15 bytes (a random 128-bit
   serial is shorter 1 time in 65,536), and names inside both CAs' constraints;
   a client leaf's subject CN is one of its row's DNS names, because mutual-TLS
-  servers match it. No two rows hold one public key. Any other key or signature
+  servers match it. A leaf's 30 days count from the one listed issuing CA under
+  whose key `openssl verify` accepts the leaf, never from a name, since two
+  issuing CAs may share one during a rotation; none or more than one is a
+  finding, and so, in the default run, is a signer other than the row's
+  `issuer`. No two rows hold one public key. Any other key or signature
   algorithm, a smaller ML-DSA or SLH-DSA parameter set included, is a finding:
   there is no weaker fallback.
 - **The default run** reads every row's certificate and also walks the
@@ -3260,10 +3264,11 @@ kubectl get secrets -A -o json | scripts/check-ca.py --list pki/ca/certs.yaml --
   unreadable or malformed list (an unknown key, a dangling id or file, a bad
   name, a class that does not fit its row), a certificate OpenSSL cannot read
   (in a row's file, the scanned tree or a Secret, as is a Secret value that is
-  not base64), a row's file holding more than its one CERTIFICATE block, an
-  OpenSSL older than 3.5 (LibreSSL included), unreadable or empty stdin under
-  `--secrets`, and any unexpected exception. Exit 1 is the advisory code of
-  [`cluster-drift-plan`](INCLUDE-CONTRACT.md#civalidatecluster-drift-planyml),
+  not base64, and in a row's file or the scanned tree a CERTIFICATE block
+  without its END line), a row's file holding more than its one CERTIFICATE
+  block, an OpenSSL older than 3.5 (LibreSSL included), unreadable or empty
+  stdin under `--secrets`, and any unexpected exception. Exit 1 is the
+  advisory code of [`cluster-drift-plan`](INCLUDE-CONTRACT.md#civalidatecluster-drift-planyml),
   so nothing that failed to inspect may exit 1.
 
 ## Object storage

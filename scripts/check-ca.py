@@ -52,7 +52,10 @@ LEAF_EXTENSIONS = frozenset({"X509v3 Basic Constraints", "X509v3 Key Usage",
                              "X509v3 Extended Key Usage", "X509v3 Subject Alternative Name",
                              "X509v3 Subject Key Identifier", "X509v3 Authority Key Identifier"})
 PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
-PEM_BLOCK = re.compile(rb"-----BEGIN ([^-\r\n]*)-----.*?-----END \1-----", re.S)
+# A body never runs past five dashes: a block cut before its END line, with a whole one after
+# it, is one certificate to OpenSSL and the other to a decoder that skips the cut one.
+PEM_BLOCK = re.compile(rb"-----BEGIN ([^-\r\n]*)-----(?:(?!-----).)*-----END \1-----", re.S)
+CERT_BEGIN = b"-----BEGIN CERTIFICATE-----"
 PEM_BEGIN = re.compile(rb"-----BEGIN ([^-\r\n]*)-----")
 PRIVATE_LABEL = re.compile(rb"[A-Z0-9 ]*PRIVATE KEY")
 PEM_KEY_MARK = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -233,7 +236,10 @@ def parse_certificate(openssl: str, pem: bytes) -> Cert:
 
 def parse_certificates(openssl: str, text: str | bytes) -> list:
     data = text.encode() if isinstance(text, str) else text
-    return [parse_certificate(openssl, m.group(0) + b"\n") for m in PEM_CERT.finditer(data)]
+    blocks = PEM_CERT.findall(data)
+    if data.count(CERT_BEGIN) != len(blocks):
+        raise CertError("a CERTIFICATE block without its END line, which no check can read")
+    return [parse_certificate(openssl, block + b"\n") for block in blocks]
 
 
 def public_key_of(openssl: str, key_pem: bytes) -> str:
@@ -455,7 +461,7 @@ def load_list(path: Path, repo_root: Path) -> CaList:
     locations: dict = {}
     for section, (allowed, required) in ROW_KEYS.items():
         sections[section] = []
-        entries = raw.get(section) or []
+        entries = raw.get(section, [])
         if not isinstance(entries, list):
             errors.append("list: %s must be a list" % section)
             continue
@@ -684,6 +690,9 @@ def lifetime_findings(cert: Cert, profile: str, row: dict | None, issuer: Cert |
     if issuer is not None and profile == "issuing" and cert.not_after > issuer.not_after:
         out.append("notAfter %s outlives its root (%s)"
                    % (_stamp(cert.not_after), _stamp(issuer.not_after)))
+    if issuer is not None and profile == "issuing" and cert.not_before < issuer.not_before:
+        out.append("notBefore %s is earlier than its root's (%s)"
+                   % (_stamp(cert.not_before), _stamp(issuer.not_before)))
     return out
 
 
@@ -846,18 +855,18 @@ def load_row_certs(ca_list: CaList, openssl: str) -> dict:
             for rid, row in sorted(ca_list.rows.items()) if row.get("cert")}
 
 
-def _dn_key(name: str) -> str:
-    # OpenSSL matches names with letter case folded and runs of spaces collapsed.
-    return re.sub(r"\s+", " ", name).strip().casefold()
-
-
-def _issued_by(cert: Cert, cas: dict) -> str:
-    """The listed CA whose name the certificate gives as its issuer, or ""; a name only, so
-    it labels a certificate and never decides whether one is trusted."""
-    for cid, ca in sorted(cas.items()):
-        if _dn_key(cert.issuer) == _dn_key(ca.subject) and cert.sha512 != ca.sha512:
-            return cid
-    return ""
+def _signed_by(openssl: str, cert: Cert, cas: dict, rows: dict) -> tuple[str, list]:
+    """(the one listed issuing CA under whose key OpenSSL verifies the certificate, []), else
+    ("", why not). Two issuing CAs share a name during a rotation, so a name decides nothing."""
+    ids = [cid for cid, ca in sorted(cas.items()) if rows[cid]["profile"] == "issuing"
+           and not verify(openssl, cert, [ca], [], partial=True, strict=False,
+                          check_anchor=False)]
+    if len(ids) == 1:
+        return ids[0], []
+    if ids:
+        return "", ["its signature verifies under each of %s, so its issuing CA is ambiguous"
+                    % ", ".join(ids)]
+    return "", ["its signature verifies under no listed issuing CA"]
 
 
 def _is_ca(cert: Cert) -> bool:
@@ -884,9 +893,17 @@ def check_static(ca_list: CaList, openssl: str, scan_dirs: list) -> tuple[list, 
         row = rows[rid]
         if row["section"] == "classical":
             continue
-        issuer = certs.get(row.get("issuer", ""))
+        issuer_id = row.get("issuer", "")
         found = profile_findings(cert, row["profile"], row)
-        found += lifetime_findings(cert, row["profile"], row, issuer)
+        if row["section"] == "leaves":
+            # Its anchors may hold another issuing CA of the same name, which a chain accepts.
+            signer, unknown = _signed_by(openssl, cert, cas, rows)
+            if signer and signer != issuer_id:
+                unknown.append("is signed by %s, its row names %s" % (signer, issuer_id))
+            found += unknown
+            issuer_id = signer or issuer_id
+        found += lifetime_findings(cert, row["profile"], dict(row, issuer=issuer_id),
+                                   certs.get(issuer_id))
         found += _chain_findings(cert, row, certs, rows, openssl)
         out += ["%s: %s" % (rid, f) for f in found]
     # One key per link and role: a stolen leaf key then reaches one link only.
@@ -950,10 +967,11 @@ def _stray_findings(cert: Cert, ca_list: CaList, cas: dict, listed: list, pool: 
     rows = [r for r in ca_list.sections["leaves"] if r["names"] == names]
     if not rows:
         return ["a certificate under a listed CA whose names no row lists: %s" % _describe(names)]
+    signer, unknown = _signed_by(openssl, cert, cas, ca_list.rows)
     first = []
     for row in rows:
-        issuer_id = _issued_by(cert, cas) or row["issuer"]
-        found = profile_findings(cert, row["profile"], row) + lifetime_findings(
+        issuer_id = signer or row["issuer"]
+        found = unknown + profile_findings(cert, row["profile"], row) + lifetime_findings(
             cert, row["profile"], dict(row, issuer=issuer_id), cas.get(issuer_id))
         if not found:
             return []
@@ -1085,17 +1103,19 @@ def _secret_blobs(secret: dict) -> tuple[list, list, list]:
 def _judge_leaf(row: dict, cert_blocks: list, key_blocks: list, cas: dict, rows: dict,
                 openssl: str) -> tuple[list, str]:
     """(findings, the leaf's public key or "")."""
+    # Every certificate first: one OpenSSL cannot read exits 2 whatever else is wrong.
+    parsed = [parse_certificate(openssl, b) for b in cert_blocks]
     if len(key_blocks) != 1:
         return ["holds %d private keys, a leaf Secret needs exactly one" % len(key_blocks)], ""
-    parsed = [parse_certificate(openssl, b) for b in cert_blocks]
     ca_hashes = {c.sha512 for c in cas.values()}
     leaves = [c for c in parsed if c.sha512 not in ca_hashes]
     if len(leaves) != 1:
         return ["holds %d leaf certificates, a leaf Secret needs exactly one" % len(leaves)], ""
     leaf = leaves[0]
     # A leaf may still come from the previous issuing CA while a rotation is under way.
-    issuer_id = _issued_by(leaf, cas) or row["issuer"]
-    out = profile_findings(leaf, row["profile"], row)
+    signer, out = _signed_by(openssl, leaf, cas, rows)
+    issuer_id = signer or row["issuer"]
+    out += profile_findings(leaf, row["profile"], row)
     out += lifetime_findings(leaf, row["profile"], dict(row, issuer=issuer_id),
                              cas.get(issuer_id))
     missing = [a for a in row["anchors"] if a not in cas]
@@ -1117,12 +1137,12 @@ def _judge_leaf(row: dict, cert_blocks: list, key_blocks: list, cas: dict, rows:
 
 def _judge_trust(row: dict, cert_blocks: list, key_blocks: list, cas: dict,
                  openssl: str) -> list:
+    present = {parse_certificate(openssl, b).sha512 for b in cert_blocks}
     if key_blocks:
         return ["a trust file holds a private key"]
     missing_cert = [cid for cid in row["certs"] if cid not in cas]
     if missing_cert:
         return ["cannot be matched: %s has no committed certificate" % ", ".join(missing_cert)]
-    present = {parse_certificate(openssl, b).sha512 for b in cert_blocks}
     wanted = {cas[cid].sha512: cid for cid in row["certs"]}
     parts = []
     missing = sorted(cid for digest, cid in wanted.items() if digest not in present)
