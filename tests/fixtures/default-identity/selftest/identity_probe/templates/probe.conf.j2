@@ -4,6 +4,9 @@ port={{ identity_probe_port }}
 name={{ identity_probe_name }}
 greeting={{ identity_probe_greeting }}
 host={{ ansible_facts['hostname'] }}
+nodes={{ groups['identity_probe_nodes'] | default([]) | join(',') }}
+{% set peers = groups['identity_probe_peers'] | default([]) %}
+peers={{ peers | zip(peers | map('extract', hostvars, 'identity_probe_peer_port')) | map('join', ':') | join(',') }}
 {% if identity_probe_verbose %}
 verbose=on
 {% endif %}

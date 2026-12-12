@@ -27,6 +27,7 @@ ROWS = REPO / "tests" / "fixtures" / "default-identity"
 COLLECTION = "ansible_collections/weisssrv/infra"
 FQCN = "weisssrv.infra"
 ROW_KEYS = {"role", "base_ref", "scenario", "host", "inputs", "vars", "unset", "templates", "allow"}
+INVENTORY_KEYS = {"group_vars", "host_vars", "hosts"}
 GENERATED = "_default_identity_"
 # What a role ships that is not role output: neither proof compares it.
 NOT_OUTPUT = {"molecule", "README.md"}
@@ -110,10 +111,13 @@ class Difference:
 class Scenario:
     host: str
     groups: tuple
+    # Molecule's inventory.group_vars and host_vars: every group, every host.
     group_vars: dict
     host_vars: dict
     play_vars: dict
     role_vars: dict
+    # molecule's inventory.hosts: stand-ins beside the platform, as an inventory.
+    hosts: dict = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -631,9 +635,12 @@ def _scenario(row: Row, role_dir: Path) -> Scenario:
         raise RowError(f"{row.path}: host {host} is not a platform of scenario {row.scenario}")
     provisioner = molecule.get("provisioner") or {}
     inventory = provisioner.get("inventory") or {}
-    if set(inventory) - {"group_vars", "host_vars"}:
-        raise RowError(f"{row.path}: inventory keys {sorted(set(inventory) - {'group_vars', 'host_vars'})}"
+    if set(inventory) - INVENTORY_KEYS:
+        raise RowError(f"{row.path}: inventory keys {sorted(set(inventory) - INVENTORY_KEYS)}"
                        " are not reproduced by the harness")
+    hosts = inventory.get("hosts") or {}
+    if not isinstance(hosts, dict):
+        raise RowError(f"{row.path}: inventory hosts is a mapping of groups, as an inventory file")
     groups = tuple(platforms[host].get("groups") or ())
     group_vars = inventory.get("group_vars") or {}
     converge = directory / ((provisioner.get("playbooks") or {}).get("converge") or "converge.yml")
@@ -642,9 +649,11 @@ def _scenario(row: Row, role_dir: Path) -> Scenario:
         raise RowError(f"{row.path}: {converge.name} applies no {row.role}")
     if play.get("vars_files"):
         raise RowError(f"{row.path}: converge vars_files are not reproduced by the harness")
-    return Scenario(host, groups, {g: group_vars.get(g) or {} for g in ("all", *groups)},
-                    (inventory.get("host_vars") or {}).get(host) or {},
-                    play.get("vars") or {}, role_vars)
+    # Every group's vars: a stand-in's group need not be one of the platform's.
+    names = ("all", *groups, *sorted(set(group_vars) - {"all", *groups}))
+    return Scenario(host, groups, {g: group_vars.get(g) or {} for g in names},
+                    {h: v or {} for h, v in (inventory.get("host_vars") or {}).items()},
+                    play.get("vars") or {}, role_vars, hosts)
 
 
 def _converge_call(plays: list, role: str):
@@ -828,14 +837,24 @@ def _start(run: Path, collections: Path, scenario: Scenario, play: dict, flags: 
     """ansible-playbook on localhost in its own directory, started, not awaited."""
     shutil.rmtree(run, ignore_errors=True)
     run.mkdir(parents=True)
-    host = {**scenario.host_vars, "ansible_connection": "local",
-            "ansible_python_interpreter": sys.executable}
-    inventory = {"all": {"vars": scenario.group_vars["all"], "hosts": {scenario.host: host},
-                         "children": {g: {"hosts": {scenario.host: {}},
-                                          "vars": scenario.group_vars[g]}
-                                      for g in scenario.groups}}}
-    # JSON is YAML, and json.dumps keeps each value's type for Ansible's loader.
-    (run / "inventory.yml").write_text(json.dumps(inventory, default=str), encoding="utf-8")
+    # Molecule's layout: the platform's file sorts before the stand-ins' `hosts`,
+    # the vars are files beside them, which outrank both files' inline vars, and
+    # every file is dumped with its keys sorted.
+    inventory = run / "inventory"
+    files = {"ansible_inventory.yml": {g: {"hosts": {scenario.host: {}}}
+                                       for g in ("all", *scenario.groups)}}
+    if scenario.hosts:
+        files["hosts"] = scenario.hosts
+    host_vars = {**scenario.host_vars, scenario.host: {
+        **scenario.host_vars.get(scenario.host, {}), "ansible_connection": "local",
+        "ansible_python_interpreter": sys.executable}}
+    for sub, entries in (("group_vars", scenario.group_vars), ("host_vars", host_vars)):
+        files.update({f"{sub}/{name}": values for name, values in entries.items()})
+    for rel, data in files.items():
+        (inventory / rel).parent.mkdir(parents=True, exist_ok=True)
+        # JSON is YAML, and json.dumps keeps each value's type for Ansible's loader.
+        (inventory / rel).write_text(json.dumps(data, default=str, sort_keys=True),
+                                     encoding="utf-8")
     (run / "play.yml").write_text(json.dumps([play], default=str), encoding="utf-8")
     (run / "ansible.cfg").write_text("[defaults]\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANSIBLE_")}
@@ -850,7 +869,7 @@ def _start(run: Path, collections: Path, scenario: Scenario, play: dict, flags: 
     # Output goes to files, so a run that prints a lot never blocks on a full pipe.
     with (run / "stdout").open("wb") as out, (run / "stderr").open("wb") as err:
         proc = subprocess.Popen([sys.executable, "-m", "ansible.cli.playbook", "-i",
-                                 "inventory.yml", "play.yml", *flags], cwd=run, env=env,
+                                 "inventory", "play.yml", *flags], cwd=run, env=env,
                                 stdout=out, stderr=err)
     return proc, run, flags
 

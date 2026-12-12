@@ -14,3 +14,4 @@ Assert no cluster-scope firewall input is scoped to the Proxmox group
 Assert a reachable Proxmox node was found for the cluster-scope tasks
 Validate the compiled ruleset after publishing
 Assert a cluster with a relay guest names the sg-smtp-relay client scope
+Assert the exporter token lifetime is a whole number of days

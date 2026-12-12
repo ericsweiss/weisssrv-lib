@@ -146,6 +146,9 @@ CASES = {
         # The role's own publish task, driven against a pve-firewall stub that
         # prints a parse error and exits 0; no run_once on it.
         "Validate the compiled ruleset after publishing": 1,
+        # A lifetime that is not a whole number of days, inside the run-once
+        # pveum reconcile driven against a pveum stub.
+        "Assert the exporter token lifetime is a whole number of days": RunOnce(1),
     },
     "proxmox_ha/default": {
         # run_once on the assert itself; main.yml includes rules.yml under it.

@@ -46,9 +46,17 @@ is refused. P2 runs for every row.
 - Templates: every listed template renders to the same bytes at two points.
   `defaults` is the role's defaults and vars with only the row's `inputs` and
   `vars` and the template's `vars` over them. `scenario` is the base ref's
-  molecule scenario (`group_vars` for `all` and the host's groups, the host's
-  `host_vars`, the converge play's `vars` and the variables the converge passes
-  to the role) with the row's `vars` and the template's `vars`. Each render
+  molecule scenario (every group's `group_vars`, every host's `host_vars`, the
+  stand-in hosts of `inventory.hosts`, the converge play's `vars` and the
+  variables the converge passes to the role) with the row's `vars` and the
+  template's `vars`. The inventory is a directory laid out as molecule writes
+  it: the row's host and its groups in `ansible_inventory.yml`, the stand-ins
+  in `hosts`, which loads after it, and each `group_vars` and `host_vars` entry
+  as a file beside them, every file with its keys sorted. So those files take
+  precedence over the inline vars of both inventory files, and the row's host
+  comes first in a group it shares with stand-ins. The render runs on the
+  row's host only, so the stand-ins reach a template through `groups` and
+  `hostvars`. Any other `inventory` key is refused. Each render
   runs `ansible.builtin.template` inside the role through `include_role` on
   localhost, with the role's meta dependencies left out and its template
   task's rendering options copied.
