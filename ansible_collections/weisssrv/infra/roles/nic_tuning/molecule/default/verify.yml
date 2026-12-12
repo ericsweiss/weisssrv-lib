@@ -713,3 +713,39 @@
       vars:
         nic_tuning_bond_unenslaved_text: >-
           {{ nic_tuning_bond_unenslaved_file.content | b64decode }}
+
+# A dry run of a bonded host with a pinned leg: the membership read must run
+# under --check too, or the assert after it fails on every active-backup host.
+# The check_mode keyword leaves ansible_check_mode false, so this nests --check.
+- name: Verify the role completes under ansible-playbook --check
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Check mode | run check-mode.yml with --check on this inventory
+      ansible.builtin.command:
+        argv: "{{ [ansible_playbook_python, '-m', 'ansible', 'playbook', '--check']
+                  + (ansible_inventory_sources | map('regex_replace', '^', '--inventory=') | list)
+                  + [playbook_dir ~ '/check-mode.yml'] }}"
+      # Plain text: junit stores this output, and colour escapes are not XML.
+      environment:
+        ANSIBLE_FORCE_COLOR: "false"
+        ANSIBLE_NOCOLOR: "true"
+      delegate_to: localhost
+      run_once: true
+      register: nic_tuning_check_run
+      changed_when: false
+      failed_when: false
+
+    - name: Verify the dry run with a bond primary pinned completes
+      ansible.builtin.assert:
+        that:
+          - nic_tuning_check_run.rc == 0
+          # A play that matches no host also exits 0: require each inner pass.
+          - "'check mode reads the bond membership and writes nothing' in nic_tuning_check_run.stdout"
+          - "'a dry run refuses a primary the bond does not enslave' in nic_tuning_check_run.stdout"
+        fail_msg: >-
+          ansible-playbook --check of check-mode.yml exited
+          {{ nic_tuning_check_run.rc }}, or an inner assert did not pass:
+          {{ (nic_tuning_check_run.stdout_lines[-12:]
+              + nic_tuning_check_run.stderr_lines[-8:]) | join(' | ') }}
+        success_msg: "the role's dry run with a bond primary pinned completes"

@@ -128,6 +128,7 @@
       ansible.builtin.command: dpkg-query -W -f '${Version}' rclone
       register: restic_offsite_rclone_probe
       changed_when: false
+      check_mode: false
       failed_when: false
 
     - name: Decide whether the rclone pin is already satisfied
@@ -155,9 +156,12 @@
           retries: 3
           delay: 5
 
+        # Check mode fetches no .deb (get_url only reports the download as a
+        # change), so that change reports the pending install and this is skipped.
         - name: Install the downloaded rclone deb
           ansible.builtin.apt:
             deb: "/var/tmp/{{ restic_offsite_rclone_deb_name }}"
+          when: not ansible_check_mode
       always:
         - name: Remove the downloaded rclone deb
           ansible.builtin.file:

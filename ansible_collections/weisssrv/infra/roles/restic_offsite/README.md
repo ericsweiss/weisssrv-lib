@@ -428,6 +428,11 @@ true and silently skip the pinned install. The downloaded `.deb` is removed
 again once installed, and any stray `/usr/local/bin/rclone` shadowing the
 packaged binary is deleted.
 
+Under `--check` the installed-version probe still runs, so a host already at
+the pin plans nothing. On a host that is not, the download reports the pending
+install as a change and the install itself is skipped: check mode fetches no
+`.deb` to install.
+
 The role is **amd64 only**. `restic_offsite_rclone_deb_sha256` pins rclone's
 amd64 `.deb`, and a host reporting any other architecture fails the pin assert
 by name rather than installing an unverified artefact. Supporting a second
@@ -444,4 +449,7 @@ rotating deep-verify cursor, and the stale-source abort (`success=0`).
 retention-guard and stale-lock logic against a stubbed `restic`;
 `molecule/default/files/restic-offsite-contract-assert.sh` statically pins the
 zvol-clone / subcommand / restic-flag / metric-name contract the container
-cannot run.
+cannot run. Verify ends by running `molecule/default/check-mode.yml` with
+`ansible-playbook --check` (the `check_mode` keyword leaves `ansible_check_mode`
+false), once with rclone at the pin and once with it removed, and asserts the
+dry run completes, reads the installed version and changes nothing.

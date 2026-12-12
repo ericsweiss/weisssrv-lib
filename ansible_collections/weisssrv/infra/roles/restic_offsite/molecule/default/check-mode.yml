@@ -1,0 +1,56 @@
+---
+# verify.yml runs this with `ansible-playbook --check`: only that flag sets
+# ansible_check_mode, which the rclone install step reads.
+- name: Check mode
+  hosts: all
+  become: true
+  # The rclone pin assert reads ansible_architecture.
+  gather_facts: true
+  tasks:
+    - name: Check mode | run the role on the converged host
+      ansible.builtin.include_role:
+        name: weisssrv.infra.restic_offsite
+
+    - name: Verify check mode reads the installed rclone and plans no install
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode
+          - restic_offsite_rclone_probe is not skipped
+          - restic_offsite_rclone_pin_satisfied | bool
+          - restic_offsite_rclone_download is skipped
+        fail_msg: >-
+          Under --check the rclone probe was skipped or the pinned rclone read as
+          missing, so the dry run plans a download on a host already at the pin.
+        success_msg: "at the pin a dry run reads rclone and plans no install"
+
+    - name: Check mode | remove rclone so the pin is no longer met
+      ansible.builtin.apt:
+        name: rclone
+        state: absent
+      check_mode: false
+
+    - name: Check mode | run the role with the pin not met
+      ansible.builtin.include_role:
+        name: weisssrv.infra.restic_offsite
+
+    - name: Check mode | read the installed packages after the dry run
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Check mode | look for a downloaded rclone deb
+      ansible.builtin.find:
+        paths: /var/tmp
+        patterns: "rclone-*.deb"
+      register: restic_offsite_check_debs
+
+    - name: Verify a pending rclone install is reported, not attempted
+      ansible.builtin.assert:
+        that:
+          - not (restic_offsite_rclone_pin_satisfied | bool)
+          - restic_offsite_rclone_download is changed
+          - "'rclone' not in ansible_facts.packages"
+          - restic_offsite_check_debs.matched == 0
+        fail_msg: >-
+          With rclone missing, the dry run did not report the pinned download as
+          pending, or it installed rclone or left a .deb in /var/tmp.
+        success_msg: "check mode reports a pending rclone install and changes nothing"

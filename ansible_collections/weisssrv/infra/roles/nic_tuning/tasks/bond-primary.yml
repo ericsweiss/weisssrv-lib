@@ -116,6 +116,7 @@
     executable: /bin/bash
   register: nic_tuning_bond_primary_members
   changed_when: false
+  check_mode: false
 
 - name: Assert the bond primary is a slave of the active-backup bond
   ansible.builtin.assert:
