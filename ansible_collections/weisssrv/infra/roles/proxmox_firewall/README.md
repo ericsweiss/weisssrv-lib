@@ -73,6 +73,10 @@ While both `_create` and `_privsep` are true, the role also adds the token's own
 an existing token, rotate it by hand with the flags you want (the message the
 role prints at creation spells them out) and store the new secret.
 
+A release of this role without `proxmox_firewall_exporter_token_create`
+creates the token whenever it is absent, so once the token is deleted the
+rollback is this input, never a pin to an earlier release.
+
 ## Variables
 
 | Variable | Default | Purpose |
@@ -85,7 +89,7 @@ role prints at creation spells them out) and store the new secret.
 | `proxmox_firewall_storage_smb_server` | `true` | Whether those storage nodes also reference `sg-smb-server` (`:445`); false drops that one `GROUP` line and keeps `sg-nfs-server` |
 | `proxmox_firewall_host_extra_groups` | `[]` | Extra `GROUP <name>` references appended to this node's host.fw, after the built-ins |
 | `proxmox_firewall_dns_admin_ports` | `:443` + `:3000`, admin sets only | Resolver admin surfaces in `sg-dns` (`{port, sources[], comment?}`, asserted) |
-| `proxmox_firewall_dns_dot_listener` | `true` | The resolver's DNS-over-TLS listener rules in `sg-dns` (`:853` udp and tcp from the two admin sets); false drops them. The `:853` egress rules in `sg-smtp-relay` and `sg-host-egress` stay |
+| `proxmox_firewall_dns_dot_listener` | `true` | The inbound `:853` rules in `sg-dns` (DoT on tcp, DoQ on udp, from the two admin sets), for every guest carrying `sg-dns`; false drops them. Cluster scope (`group_vars/all`, see "Variable scope"). No outbound rule changes |
 | `proxmox_firewall_dns_client_sources` | `[admin_ts, admin_lan]` | IPSets allowed to resolve (`:53` tcp+udp in `sg-dns`) — point it at a wider client set when `admin_lan` holds only the management subnet |
 | `proxmox_firewall_k3s_ingress_int_sources` | `[admin_ts, admin_lan]` | IPSets allowed at the internal Traefik ingress (`:80`/`:443` in `sg-k3s-ingress-int`) — same split |
 | `proxmox_firewall_metrics_scrape_ports` | `[]` | Application scrape targets appended to `sg-metrics` (same `{port, sources[], comment?}` schema, asserted) |
@@ -143,7 +147,8 @@ and the second `cluster.fw` render out of every later play.
 Guest plays include this role too, and `cluster.fw` is rendered from the play's
 first host, not from the Proxmox delegate. Every cluster-scope input must
 therefore be defined in `group_vars/all`, a scope every including play sees.
-It never goes in the Proxmox group's vars. The cluster-scope inputs are
+It never goes in another group's vars or a host's own, the Proxmox group's and
+the resolvers' included. The cluster-scope inputs are
 `proxmox_firewall_security_groups`,
 `_extra_aliases`, `_admin_lan_cidrs`, `_admin_ts_cidrs`, `_smb_client_cidrs`,
 `_dns_admin_ports`, `_dns_dot_listener`, `_dns_client_sources`,
@@ -151,8 +156,9 @@ It never goes in the Proxmox group's vars. The cluster-scope inputs are
 `_smtp_relay_sources`, `_smtp_relay_extra_egress_ports`, `_wan_wireguard_vips`,
 `_k3s_public_vips`, `_insecure_migration_ports` and `_cluster_rules`. The
 `sg-host-egress` group itself lives in cluster.fw; only the flag that
-references it is per host. The role asserts this against the delegate's own
-scope and fails loudly, naming the variable.
+references it is per host. Before anything is published, the role fails
+loudly, naming the variable, when the inventory sets one for only some of its
+hosts or when the play's value differs from the delegate's.
 
 The exporter-token inputs (`_exporter_token_create`, `_exporter_token_privsep`
 and `_exporter_token_expire_days`) work the other way round. The pveum
@@ -238,9 +244,13 @@ a credentialed surface, and a relay's log sink is site data:
   `proxmox_firewall_dns_admin_ports`, which defaults to the two admin sets on
   :443 and :3000. Admitting a scraper to the plaintext :3000 API means adding
   its set to that entry's `sources` — that API answers HTTP Basic in the clear.
-  A resolver that serves no DNS-over-TLS sets
-  `proxmox_firewall_dns_dot_listener: false`, which drops the four :853 listener
-  rules and nothing else.
+  A site whose resolvers serve neither DoT nor DoQ sets
+  `proxmox_firewall_dns_dot_listener: false` in `group_vars/all`. That drops the
+  four inbound :853 rules of `sg-dns` for every resolver at once, and nothing
+  else. `sg-dns` is one group in the one cluster.fw, so the switch never goes in
+  a resolver's host or group vars: set there, it would hold only in plays whose
+  first host is a resolver, and the role fails every play instead (see
+  "Variable scope").
 - The two **service** surfaces — resolution (`:53` in `sg-dns`) and the internal
   ingress (`:80`/`:443` in `sg-k3s-ingress-int`) — take their client scope from
   `proxmox_firewall_dns_client_sources` and

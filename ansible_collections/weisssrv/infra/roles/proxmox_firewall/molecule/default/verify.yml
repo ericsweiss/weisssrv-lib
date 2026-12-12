@@ -1124,27 +1124,12 @@
           delegate selection skips an unreachable host, fails when nothing
           answered, and honours an explicit pin
 
-    # The DoT switch closes the resolver's own 853 listener and nothing else: the
-    # admin surfaces and :53 keep their rules in order, and a resolver's upstream
-    # DoT still leaves through the egress groups.
-    - name: Render cluster.fw with the DoT listener rules switched off
-      vars:
-        firewall_role_templates: "{{ playbook_dir | dirname | dirname }}/templates"
-        proxmox_firewall_admin_ts_cidrs: ["100.64.0.0/10"]
-        proxmox_firewall_smb_client_cidrs: ["192.168.0.0/24"]
-        proxmox_firewall_cluster_rules: []
-        proxmox_firewall_security_groups: []
-        proxmox_firewall_dns_client_sources: [admin_ts, admin_lan]
-        proxmox_firewall_k3s_ingress_int_sources: [admin_ts, admin_lan]
-        proxmox_firewall_dns_dot_listener: false
-      ansible.builtin.template:
-        src: "{{ firewall_role_templates }}/cluster.fw.j2"
-        dest: /tmp/cluster.fw.dot-off
-        mode: "0644"
-
-    - name: Read the DoT-off render
+    # The second converge play published both switches' off arms through the
+    # role. DoT off drops sg-dns's inbound :853 rules and nothing else; the
+    # nodes' and the relay's :853 OUT rules stay.
+    - name: Read the cluster.fw published with the DoT listener off
       ansible.builtin.slurp:
-        src: /tmp/cluster.fw.dot-off
+        src: /tmp/pve-firewall-switches-off/firewall/cluster.fw
       register: cluster_fw_dot_off
 
     - name: Assert the DoT switch drops the listener rules and only those
@@ -1176,21 +1161,9 @@
 
     # The SMB switch drops the storage node's sg-smb-server reference only; the
     # NFS group and the base groups stay where they were.
-    - name: Render host.fw for a storage node with the SMB group reference off
-      vars:
-        firewall_role_templates: "{{ playbook_dir | dirname | dirname }}/templates"
-        proxmox_firewall_log_level_in: nolog
-        proxmox_role: nas
-        proxmox_firewall_storage_role_name: nas
-        proxmox_firewall_storage_smb_server: false
-      ansible.builtin.template:
-        src: "{{ firewall_role_templates }}/host.fw.j2"
-        dest: /tmp/host.fw.smb-off
-        mode: "0644"
-
-    - name: Read the SMB-off render
+    - name: Read the host.fw published with the SMB group reference off
       ansible.builtin.slurp:
-        src: /tmp/host.fw.smb-off
+        src: /tmp/pve-firewall-switches-off/nodes/proxmox-firewall-test/host.fw
       register: host_fw_smb_off
 
     - name: Assert the SMB switch drops only the sg-smb-server reference

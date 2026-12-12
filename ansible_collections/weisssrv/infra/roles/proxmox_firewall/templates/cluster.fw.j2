@@ -60,8 +60,9 @@ policy_out: ACCEPT
 
 [group sg-dns]
 
-{# The resolver's own DoT listener only: a resolver forwarding upstream over
-   DoT leaves through the egress groups, whose 853 rules this leaves alone. #}
+{# Inbound :853 only. The resolvers' own upstream DoT leaves under their guest
+   policy_out; sg-host-egress (nodes) and sg-smtp-relay (the relay) keep their
+   own :853 OUT rules. #}
 {% if proxmox_firewall_dns_dot_listener | default(true) | bool %}
 # DoT (DNS over TLS)
 IN ACCEPT -source +dc/admin_ts -p udp -dport 853 -log nolog

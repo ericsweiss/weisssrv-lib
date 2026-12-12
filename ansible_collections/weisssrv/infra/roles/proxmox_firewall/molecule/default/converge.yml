@@ -67,6 +67,22 @@
         proxmox_firewall_host_extra_groups:
           - sg-example-web
 
+    # The DoT and SMB switches' off arms through the role, into their own stub
+    # tree and staging dir; clearing the run-once fact lets cluster.fw render.
+    - name: Clear the cluster run-once fact for the switches-off render
+      ansible.builtin.set_fact:
+        _proxmox_firewall_cluster_done: false
+
+    - name: Re-include proxmox_firewall with the DoT listener and SMB group off
+      ansible.builtin.include_role:
+        name: weisssrv.infra.proxmox_firewall
+      vars:
+        proxmox_firewall_config_dir: /tmp/pve-firewall-switches-off/firewall
+        proxmox_firewall_node_dir: /tmp/pve-firewall-switches-off/nodes
+        proxmox_firewall_staging_dir: /var/lib/pve-firewall-ansible-switches-off
+        proxmox_firewall_dns_dot_listener: false
+        proxmox_firewall_storage_smb_server: false
+
     - name: Re-include proxmox_firewall for a guest whose group list is empty
       tags: [molecule-idempotence-notest]
       ansible.builtin.include_role:

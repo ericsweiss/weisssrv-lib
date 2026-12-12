@@ -73,8 +73,8 @@ proxmox_firewall_dns_admin_ports:
   - port: 3000
     sources: [admin_ts, admin_lan]
     comment: resolver plaintext admin API
-# sg-dns's DNS-over-TLS listener rules (853/udp+tcp from the admin sets). False
-# drops them for a resolver that serves no DoT; outbound 853 stays allowed.
+# sg-dns's inbound :853 rules (DoT on tcp, DoQ on udp) from the admin sets.
+# False drops them for every guest carrying sg-dns. Cluster scope: group_vars/all.
 proxmox_firewall_dns_dot_listener: true
 # IPSet names scoping the two SERVICE surfaces: :53 (sg-dns) and :80/:443
 # (sg-k3s-ingress-int). Non-empty lists of IPSet names, one `+dc/<name>` rule

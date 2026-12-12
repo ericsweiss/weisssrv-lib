@@ -23,17 +23,26 @@
       - proxmox_firewall_cluster_rules
       - proxmox_firewall_insecure_migration_ports
     _proxmox_firewall_delegate_vars: "{{ hostvars[_proxmox_firewall_delegate] }}"
+    # The inventory hosts whose own scope sets the input: every one, or none.
+    _proxmox_firewall_scope_hosts: >-
+      {{ groups['all'] | map('extract', hostvars) | select('contains', item)
+         | map(attribute='inventory_hostname') | list }}
   ansible.builtin.assert:
     that:
       - >-
         item not in _proxmox_firewall_delegate_vars or
         _proxmox_firewall_delegate_vars[item] == (vars[item] | default(None))
+      - _proxmox_firewall_scope_hosts | length in [0, groups['all'] | length]
     fail_msg: >-
-      {{ item }} differs between this play ({{ vars[item] | default('<undefined>') }})
+      {% if _proxmox_firewall_scope_hosts | length in [0, groups['all'] | length] %}{{ item }}
+      differs between this play ({{ vars[item] | default('<undefined>') }})
       and {{ _proxmox_firewall_delegate }}
       ({{ _proxmox_firewall_delegate_vars[item] | default('<undefined>') }}).
       cluster.fw renders from this play's scope, so the datacenter file would be
-      written from the value above. Move it to a scope every including play sees
+      written from the value above.{% else %}{{ item }} is set for
+      {{ _proxmox_firewall_scope_hosts | join(', ') }} only, so a play whose first
+      host is elsewhere would write the datacenter file from another value.{% endif %}
+      Move it to a scope every including play sees
       (group_vars/all) — see the role README, "Variable scope".
     quiet: true
   loop: "{{ _proxmox_firewall_cluster_scope_vars }}"

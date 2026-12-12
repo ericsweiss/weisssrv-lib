@@ -108,9 +108,8 @@ def test_dot_off_drops_the_four_listener_rules_and_their_heading_only() -> None:
     assert delta(on, off) == ["- # DoT (DNS over TLS)"] + ["- " + rule for rule in DOT_RULES]
 
 
-def test_dot_off_keeps_outbound_853_for_resolvers_and_nodes() -> None:
-    """The switch closes the resolver's own listener; a resolver forwarding
-    upstream over DoT still leaves on 853 through the egress groups."""
+def test_dot_off_leaves_the_node_and_relay_853_egress_rules() -> None:
+    """The switch is inbound only; the nodes' and the relay's :853 OUT rules stay."""
     off = render("cluster.fw.j2", **{DOT: False})
     for group in ("group sg-host-egress", "group sg-smtp-relay"):
         rules = section(off, group)
