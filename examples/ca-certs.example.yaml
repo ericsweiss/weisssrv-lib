@@ -1,0 +1,67 @@
+---
+# A private CA's certificate list, read by scripts/check-ca.py. No row has a
+# `cert:` yet: a signing session adds each one when it issues it. Names and
+# addresses are documentation placeholders; the format is in docs/SCRIPTS.md.
+version: 1
+cas:
+  - id: root-1
+    profile: root
+    description: SLH-DSA-SHAKE-256s root; signs issuing CAs only
+    name_constraints:
+      permitted_dns: [example.org, cluster.local]
+      permitted_ip: [192.0.2.0/24, 198.51.100.0/24]
+      excluded_ip: ["::/0"]
+  - id: issuing-1
+    profile: issuing
+    issuer: root-1
+    description: ML-DSA-87 issuing CA; signs every leaf
+    name_constraints:
+      permitted_dns: [example.org, cluster.local]
+      permitted_ip: [192.0.2.0/25]
+      excluded_ip: ["::/0"]
+leaves:
+  - id: front-unlock
+    profile: server
+    class: cluster
+    issuer: issuing-1
+    lifetime_days: 90
+    dns: [unlock.example.org]
+    anchors: [root-1]
+    key_location: ingress/front-unlock-tls
+    consumers: [kubernetes/ingress/front.yaml]
+    verifiers: [the unlock client, with the root alone]
+  - id: db-server
+    profile: server
+    class: cluster
+    issuer: issuing-1
+    lifetime_days: 90
+    dns: [db.apps.svc.cluster.local]
+    anchors: [root-1, issuing-1]
+    key_location: apps/db-tls
+  - id: console-node-1
+    profile: server
+    class: console
+    issuer: issuing-1
+    lifetime_days: 180
+    dns: [node-1.example.org]
+    ip: [192.0.2.11]
+    anchors: [issuing-1]
+    key_location: /etc/example/console.pem
+  - id: edge-client
+    profile: client
+    class: third-party
+    issuer: issuing-1
+    lifetime_days: 365
+    dns: [edge-client.example.org]
+    anchors: [root-1, issuing-1]
+    description: the key is held by the service that presents it, so no key_location
+trust_files:
+  - id: anchors-root
+    certs: [root-1]
+    key_location: apps/ca-root
+  - id: anchors-root-issuing
+    certs: [root-1, issuing-1]
+    key_location: ingress/ca-root-issuing
+classical:
+  - id: outside-ca-1
+    description: a certificate kept outside the CA
