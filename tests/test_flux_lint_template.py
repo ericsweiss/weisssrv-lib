@@ -197,3 +197,177 @@ class TestTheWiringActuallyRuns:
         assert proc.returncode == 1
         assert "scripts/flux-lint.sh not found" in proc.stdout
         assert "scripts/vendorable-paths.yml" in proc.stdout
+
+
+KC_PAYLOAD = b"kubeconform-tarball"
+KZ_PAYLOAD = b"kustomize-tarball"
+
+
+def _tenant_install(tmp_path: Path, **pins: str) -> subprocess.CompletedProcess:
+    """The before_script's tenant arm with the downloader, tar and both tools
+    stubbed; `pins` overrides the job variables the arm reads."""
+    import hashlib
+
+    bindir = tmp_path / "stubs"
+    bindir.mkdir()
+    stubs = {
+        # argv: -c <code> <url> <dest>
+        "python": (
+            "#!/bin/sh\n"
+            'case "$4" in\n'
+            f'  */kubeconform.tar.gz) printf %s {KC_PAYLOAD.decode()!r} > "$4" ;;\n'
+            f'  *) printf %s {KZ_PAYLOAD.decode()!r} > "$4" ;;\n'
+            "esac\n"
+        ),
+        "tar": f'#!/bin/sh\necho "tar $*" >> "{tmp_path}/tar-ran"\n',
+        "kubeconform": "#!/bin/sh\nexit 0\n",
+        "kustomize": "#!/bin/sh\nexit 0\n",
+    }
+    for name, body in stubs.items():
+        path = bindir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "CI_PROJECT_DIR": str(tmp_path / "project"),
+        "SUBSTITUTE": "false",
+        "KUBECONFORM_VERSION": "0.8.0",
+        "KUSTOMIZE_VERSION": "5.8.2",
+        "KUBECONFORM_SHA256": hashlib.sha256(KC_PAYLOAD).hexdigest(),
+        "KUSTOMIZE_SHA256": hashlib.sha256(KZ_PAYLOAD).hexdigest(),
+        "KUBECONFORM_SHA512": "",
+        "KUSTOMIZE_SHA512": "",
+    }
+    env.update(pins)
+    return subprocess.run(["bash", "-c", _before_script()], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+class TestSha512PinsBesideTheSha256:
+    """Each tool takes an optional SHA-512 pin; empty keeps today's checks."""
+
+    @pytest.mark.parametrize("tool", ["kubeconform", "kustomize", "helm", "flux"])
+    def test_each_tool_has_an_empty_sha512_input(self, tool):
+        inputs, _body = _spec_and_body()
+        assert inputs[f"{tool}_sha512"]["default"] == ""
+
+    @pytest.mark.parametrize("tool", ["kubeconform", "kustomize", "helm", "flux"])
+    def test_each_fetch_passes_its_sha512(self, tool):
+        assert f'"${tool.upper()}_SHA512"' in _before_script()
+
+    def test_empty_sha512_pins_install_as_before(self, tmp_path):
+        result = _tenant_install(tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").read_text().count("tar ") == 2
+
+    def test_a_mismatched_sha512_aborts_before_tar(self, tmp_path):
+        import hashlib
+
+        result = _tenant_install(tmp_path, KUBECONFORM_SHA512="0" * 128,
+                                 KUSTOMIZE_SHA512=hashlib.sha512(KZ_PAYLOAD).hexdigest())
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (tmp_path / "tar-ran").exists()
+
+    def test_matching_sha512_pins_install(self, tmp_path):
+        import hashlib
+
+        result = _tenant_install(
+            tmp_path,
+            KUBECONFORM_SHA512=hashlib.sha512(KC_PAYLOAD).hexdigest(),
+            KUSTOMIZE_SHA512=hashlib.sha512(KZ_PAYLOAD).hexdigest(),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").read_text().count("tar ") == 2
+
+
+SUBSTITUTE_PAYLOADS = {
+    "kubeconform": b"kubeconform-tarball",
+    "kustomize": b"kustomize-tarball",
+    "helm": b"helm-tarball",
+    "flux": b"flux-tarball",
+}
+
+
+def _substitute_install(tmp_path: Path, cached: tuple = (), **pins: str) -> subprocess.CompletedProcess:
+    """The before_script's root arm (`substitute: true`, weisssrv's) with id, apt,
+    pip, curl, tar and the tools stubbed; `cached` pre-seeds tarballs in the cache."""
+    import hashlib
+
+    bindir = tmp_path / "stubs"
+    bindir.mkdir()
+    cache = tmp_path / "project" / ".cache" / "flux-lint-tools"
+    cache.mkdir(parents=True)
+    for tool in cached:
+        (cache / f"{tool}.tar.gz").write_bytes(SUBSTITUTE_PAYLOADS[tool])
+    # argv: -fsSL -o <dest> <url>
+    curl = "#!/bin/sh\n" f'echo "$3" >> "{tmp_path}/curl-ran"\ncase "$3" in\n'
+    curl += "".join(f'  */{tool}.tar.gz) printf %s {payload.decode()!r} > "$3" ;;\n'
+                    for tool, payload in SUBSTITUTE_PAYLOADS.items())
+    curl += "esac\n"
+    stubs = {
+        "id": "#!/bin/sh\necho 0\n",
+        "apt-get": "#!/bin/sh\nexit 0\n",
+        "pip": "#!/bin/sh\nexit 0\n",
+        "curl": curl,
+        "tar": f'#!/bin/sh\necho "tar $*" >> "{tmp_path}/tar-ran"\n',
+        **{name: "#!/bin/sh\nexit 0\n" for name in ("kubeconform", "kustomize", "helm", "flux", "envsubst")},
+    }
+    for name, body in stubs.items():
+        path = bindir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "CI_PROJECT_DIR": str(tmp_path / "project"),
+        "SUBSTITUTE": "true",
+        "PYYAML_VERSION": "6.0.3",
+        "KUBECONFORM_VERSION": "0.8.0",
+        "KUSTOMIZE_VERSION": "5.8.2",
+        "HELM_VERSION": "4.0.0",
+        "FLUX_VERSION": "2.8.0",
+    }
+    for tool, payload in SUBSTITUTE_PAYLOADS.items():
+        env[f"{tool.upper()}_SHA256"] = hashlib.sha256(payload).hexdigest()
+        env[f"{tool.upper()}_SHA512"] = ""
+    env.update(pins)
+    return subprocess.run(["bash", "-c", _before_script()], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+def _tarred(tmp_path: Path) -> list:
+    log = tmp_path / "tar-ran"
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [tool for tool in SUBSTITUTE_PAYLOADS if any(f"/{tool}.tar.gz" in line for line in lines)]
+
+
+class TestSha512PinsInTheSubstituteArm:
+    """The root arm keeps a sha256-verified tarball cache, so a SHA-512 pin must be
+    checked on a cached tarball too, not only on a fresh download."""
+
+    def test_empty_sha512_pins_install_as_before(self, tmp_path):
+        result = _substitute_install(tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _tarred(tmp_path) == list(SUBSTITUTE_PAYLOADS)
+
+    def test_matching_sha512_pins_install(self, tmp_path):
+        import hashlib
+
+        pins = {f"{tool.upper()}_SHA512": hashlib.sha512(payload).hexdigest()
+                for tool, payload in SUBSTITUTE_PAYLOADS.items()}
+        result = _substitute_install(tmp_path, **pins)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _tarred(tmp_path) == list(SUBSTITUTE_PAYLOADS)
+
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize("tool", ["kubeconform", "flux"])
+    def test_a_mismatched_sha512_aborts_before_that_tar(self, tmp_path, tool, cached):
+        result = _substitute_install(tmp_path, cached=(tool,) if cached else (),
+                                     **{f"{tool.upper()}_SHA512": "0" * 128})
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert tool not in _tarred(tmp_path)
+        curled = (tmp_path / "curl-ran").read_text() if (tmp_path / "curl-ran").exists() else ""
+        assert (f"/{tool}.tar.gz" in curled) is not cached, "a cached tarball is not fetched again"

@@ -101,15 +101,29 @@ class TestTheShippedTable:
     def test_the_table_is_not_empty(self):
         """Vacuity guard: an empty table would pass every case below."""
         assert set(gate.TOOLS) >= {
-            "amtool", "flux", "jq", "kubeconform", "kustomize", "promtool",
+            "amtool", "crane", "flux", "jq", "kubeconform", "kustomize", "promtool",
             "shellcheck", "task", "terraform",
         }
+
+    def test_crane_carries_both_pins(self):
+        """crane is new, so it starts with the SHA-512 beside the vendor's sha256;
+        the older entries keep their sha256 alone until a consumer opts in."""
+        crane = gate.TOOLS["crane"]
+        assert crane.kind == "tar.gz" and crane.member == "crane"
+        assert "google/go-containerregistry" in crane.url
+        assert len(crane.sha512) == 128
+        others = {name for name, tool in gate.TOOLS.items() if tool.sha512}
+        assert others == {"crane"}, others
 
     @pytest.mark.parametrize("name", sorted(gate.TOOLS))
     def test_every_pin_is_well_formed(self, name):
         """An unknown placeholder or kind would only surface on a live fetch."""
         tool = gate.TOOLS[name]
         assert len(tool.sha256) == 64 and set(tool.sha256) <= set("0123456789abcdef")
+        # A SHA-512 pin is optional beside the sha256, and lower-case hex when set.
+        assert tool.sha512 == "" or (
+            len(tool.sha512) == 128 and set(tool.sha512) <= set("0123456789abcdef")
+        )
         assert tool.url.format(version=tool.version).startswith("https://")
         assert tool.kind in {gate.RAW, "zip", *gate.ARCHIVE_MODES}
         assert bool(tool.member) == (tool.kind != gate.RAW)
@@ -620,16 +634,158 @@ class TestListing:
         assert gate.main(["--list"]) == 0
         out, err = capsys.readouterr()
         assert err == ""
-        assert out.splitlines()[0].split() == ["TOOL", "VERSION", "SHA256"]
+        assert out.splitlines()[0].split() == ["TOOL", "VERSION", "SHA256", "SHA512"]
         for name, tool in gate.TOOLS.items():
             assert "%s " % name in out
             assert tool.version in out
             assert tool.sha256[:16] in out
+            assert (tool.sha512[:16] if tool.sha512 else "-") in out
 
     def test_list_reflects_an_override(self, monkeypatch):
         table = gate.pin_table(env={"TOOL_JQ_VERSION": "1.0.0",
                                     "TOOL_JQ_SHA256": "f" * 64})
         assert "jq           1.0.0      ffffffffffffffff" in table
+
+    def test_list_shows_a_sha512_override(self):
+        table = gate.pin_table(env={"TOOL_JQ_SHA512": "e" * 128})
+        row = next(line for line in table.splitlines() if line.startswith("jq "))
+        assert row.split()[-1] == "e" * 16, row
+
+
+def sha512(data: bytes) -> str:
+    return hashlib.sha512(data).hexdigest()
+
+
+class TestSha512Pins:
+    """A SHA-512 pin is accepted beside the sha256 one; a tool pinned by sha256
+    alone installs exactly as it always has."""
+
+    def test_a_tool_pinned_by_sha256_alone_keeps_its_stamp_shape(
+        self, monkeypatch, jq_raw
+    ):
+        _, target = jq_raw
+        assert run(monkeypatch, ["jq"], target) == 0
+        assert gate.stamp_path(target, "jq").read_text() == "9.9.9 %s %s\n" % (
+            sha(PAYLOAD), sha(PAYLOAD),
+        )
+
+    def test_both_pins_matching_installs(self, monkeypatch, tmp_path):
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256=sha(PAYLOAD),
+            sha512=sha512(PAYLOAD), kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 0
+        assert (target / "jq").read_bytes() == PAYLOAD
+
+    def test_a_sha512_mismatch_fails_even_when_the_sha256_matches(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256=sha(PAYLOAD),
+            sha512="0" * 128, kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 2
+        assert "sha512 mismatch" in capsys.readouterr().err
+        assert list(target.iterdir()) == []
+
+    def test_a_sha512_pin_alone_is_enough(self, monkeypatch, tmp_path):
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256="",
+            sha512=sha512(PAYLOAD), kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 0
+        assert gate.stamp_path(target, "jq").read_text() == "9.9.9 - %s %s\n" % (
+            sha(PAYLOAD), sha512(PAYLOAD),
+        )
+
+    def test_a_tool_with_no_pin_at_all_is_refused(self, monkeypatch, tmp_path, capsys):
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256="", kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 2
+        assert "no checksum" in capsys.readouterr().err
+        assert not (target / "jq").exists()
+
+    def test_the_stamp_records_the_sha512_pin(self, monkeypatch, tmp_path):
+        """A pin added later must re-check the install, so the stamp carries it."""
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256=sha(PAYLOAD),
+            sha512=sha512(PAYLOAD), kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 0
+        assert gate.stamp_path(target, "jq").read_text().split() == [
+            "9.9.9", sha(PAYLOAD), sha(PAYLOAD), sha512(PAYLOAD),
+        ]
+
+    def test_a_cached_asset_failing_a_new_sha512_pin_re_fetches(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """The kept asset is re-hashed against every pin, the new one included."""
+        asset = write_raw(tmp_path / "jq-linux-amd64")
+        pin(monkeypatch, "jq", url=as_url(asset), sha256=sha(PAYLOAD), kind=gate.RAW)
+        target = tmp_path / "bin"
+        assert run(monkeypatch, ["jq"], target) == 0
+        pin(monkeypatch, "jq", url=as_url(asset), sha256=sha(PAYLOAD),
+            sha512="0" * 128, kind=gate.RAW)
+        capsys.readouterr()
+        assert run(monkeypatch, ["jq"], target) == 2
+        assert "sha512 mismatch" in capsys.readouterr().err
+
+
+class TestSha512Overrides:
+    def test_a_sha512_override_alone_replaces_the_table_pins(self):
+        """An env pin set replaces the table's, so both are set to keep both."""
+        tool = gate.resolve("jq", gate.TOOLS["jq"], {"TOOL_JQ_SHA512": "a" * 128})
+        assert (tool.version, tool.sha256, tool.sha512) == (
+            gate.TOOLS["jq"].version, "", "a" * 128,
+        )
+
+    def test_both_overrides_keep_both_checks(self):
+        tool = gate.resolve("jq", gate.TOOLS["jq"], {
+            "TOOL_JQ_SHA256": "b" * 64, "TOOL_JQ_SHA512": "a" * 128,
+        })
+        assert (tool.sha256, tool.sha512) == ("b" * 64, "a" * 128)
+
+    def test_a_sha256_override_drops_a_table_sha512(self):
+        """crane's table SHA-512 belongs to the table's asset, not an override's."""
+        tool = gate.resolve("crane", gate.TOOLS["crane"], {"TOOL_CRANE_SHA256": "c" * 64})
+        assert (tool.sha256, tool.sha512) == ("c" * 64, "")
+
+    def test_a_version_override_takes_a_sha512_as_its_checksum(
+        self, monkeypatch, tmp_path
+    ):
+        write_raw(tmp_path / "jq-9.9.9", PAYLOAD)
+        write_raw(tmp_path / "jq-1.0.0", OTHER)
+        pin(
+            monkeypatch, "jq", url=as_url(tmp_path) + "/jq-{version}",
+            sha256=sha(PAYLOAD), kind=gate.RAW,
+        )
+        target = tmp_path / "bin"
+        monkeypatch.setenv("TOOL_JQ_VERSION", "1.0.0")
+        monkeypatch.setenv("TOOL_JQ_SHA512", sha512(OTHER))
+        monkeypatch.delenv("TOOL_JQ_SHA256", raising=False)
+        assert gate.main(["--dir", str(target), "jq"]) == 0
+        assert (target / "jq").read_bytes() == OTHER
+
+    def test_a_version_override_without_either_names_both(
+        self, monkeypatch, jq_raw, capsys
+    ):
+        _, target = jq_raw
+        monkeypatch.setenv("TOOL_JQ_VERSION", "1.0.0")
+        monkeypatch.delenv("TOOL_JQ_SHA256", raising=False)
+        monkeypatch.delenv("TOOL_JQ_SHA512", raising=False)
+        assert gate.main(["--dir", str(target), "jq"]) == 2
+        err = capsys.readouterr().err
+        assert "TOOL_JQ_SHA256" in err and "TOOL_JQ_SHA512" in err
+
+    def test_a_wrong_sha512_override_fails_the_install(
+        self, monkeypatch, jq_raw, capsys
+    ):
+        _, target = jq_raw
+        monkeypatch.setenv("TOOL_JQ_SHA256", sha(PAYLOAD))
+        monkeypatch.setenv("TOOL_JQ_SHA512", "0" * 128)
+        assert gate.main(["--dir", str(target), "jq"]) == 2
+        assert "sha512 mismatch" in capsys.readouterr().err
 
 
 if __name__ == "__main__":

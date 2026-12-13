@@ -25,6 +25,8 @@ GITHUB_EXAMPLE = REPO / "ci" / "github" / "ci.example.yml"
 DOCKER_BUILD_TEMPLATE = REPO / "ci" / "build" / "docker-build.yml"
 MOLECULE_CI_DOCKERFILE = REPO / "docker" / "molecule-ci" / "Dockerfile"
 MOLECULE_TEST_DOCKERFILE = REPO / "docker" / "molecule-test" / "Dockerfile"
+TLS_PROBE_DOCKERFILE = REPO / "docker" / "tls-probe" / "Dockerfile"
+TLS_SMOKE_TEMPLATE = REPO / "ci" / "test" / "tls-client-profile-smoke.yml"
 PRE_COMMIT = REPO / "lint" / "pre-commit-config.yaml"
 LIB_CI = REPO / ".gitlab-ci.yml"
 MOLECULE_JOBS = REPO / ".gitlab" / "ci" / "molecule-jobs.gitlab-ci.yml"
@@ -158,6 +160,17 @@ class TestFetchToolsPinParity:
         assert workflow_env(f"{tool.upper()}_VERSION") == pinned.version
         assert workflow_env(f"{tool.upper()}_SHA256") == pinned.sha256
 
+    @pytest.mark.parametrize("tool", ["kustomize", "kubeconform", "shellcheck"])
+    def test_the_github_example_sha512_matches(self, tool):
+        """Empty on both sides until a SHA-512 lands in the table, then equal."""
+        assert workflow_env(f"{tool.upper()}_SHA512") == _fetch_tools()[tool].sha512
+
+    @pytest.mark.parametrize("tool", ["kustomize", "kubeconform", "flux"])
+    def test_the_flux_lint_sha512_inputs_match(self, tool):
+        assert template_input_default(FLUX_LINT, f"{tool}_sha512") == (
+            _fetch_tools()[tool].sha512
+        )
+
     @pytest.mark.parametrize(
         ("tool", "template"),
         [("shellcheck", SHELLCHECK_TEMPLATE), ("terraform", TERRAFORM_TEMPLATE)],
@@ -184,9 +197,13 @@ _DIND_INPUTS = (
     "docker_cli_version",
     "docker_cli_sha256_amd64",
     "docker_cli_sha256_arm64",
+    "docker_cli_sha512_amd64",
+    "docker_cli_sha512_arm64",
     "buildx_version",
     "buildx_sha256_amd64",
     "buildx_sha256_arm64",
+    "buildx_sha512_amd64",
+    "buildx_sha512_arm64",
     "login_registry",
     "login_user",
     "login_password",
@@ -201,6 +218,8 @@ _DIND_SHARED_VARS = frozenset({
     "DOCKER_HOST", "DOCKER_TLS_CERTDIR", "DOCKER_BUILDKIT",
     "DOCKER_CLI_VERSION", "DOCKER_CLI_SHA256_AMD64", "DOCKER_CLI_SHA256_ARM64",
     "BUILDX_VERSION", "BUILDX_SHA256_AMD64", "BUILDX_SHA256_ARM64",
+    "DOCKER_CLI_SHA512_AMD64", "DOCKER_CLI_SHA512_ARM64",
+    "BUILDX_SHA512_AMD64", "BUILDX_SHA512_ARM64",
 })
 
 
@@ -250,7 +269,7 @@ _DOCKER_IMAGE_RE = re.compile(
     r"docker:(?P<version>\d+\.\d+\.\d+)-(?P<variant>[a-z]+)@sha256:(?P<digest>[0-9a-f]{64})"
 )
 
-_DOCKER_IMAGE_FILES = (DOCKER_BUILD_TEMPLATE, LIB_CI, MOLECULE_JOBS)
+_DOCKER_IMAGE_FILES = (DOCKER_BUILD_TEMPLATE, LIB_CI, MOLECULE_JOBS, TLS_SMOKE_TEMPLATE)
 
 
 def _docker_image_refs() -> list[tuple[str, str, str, str]]:
@@ -304,6 +323,35 @@ class TestDockerLineIsOneLine:
             assert re.search(
                 rf"{arch}\).*DOCKER_SHA256={expected};;", dockerfile
             ), f"{MOLECULE_CI_DOCKERFILE} does not pin {arch} to {expected}"
+
+    def test_the_tls_probe_cli_matches_the_template(self):
+        """The smoke job's image drives the DinD daemon with the same CLI."""
+        dockerfile = TLS_PROBE_DOCKERFILE.read_text()
+        version = template_input_default(DOCKER_BUILD_TEMPLATE, "docker_cli_version")
+        assert re.findall(r"docker-(\d+\.\d+\.\d+)\.tgz", dockerfile) == [version]
+        for arch in ("amd64", "arm64"):
+            expected = template_input_default(DOCKER_BUILD_TEMPLATE, f"docker_cli_sha256_{arch}")
+            assert re.search(rf"{arch}\).*DOCKER_SHA256={expected};;", dockerfile), arch
+
+    @pytest.mark.parametrize("name", ["dind_service", "dind_mtu"])
+    def test_the_tls_smoke_dind_matches_the_fragment(self, name):
+        assert template_input_default(TLS_SMOKE_TEMPLATE, name) == (
+            template_input_default(DOCKER_DIND_TEMPLATE, name)
+        )
+
+    @pytest.mark.parametrize("arch", ["amd64", "arm64"])
+    @pytest.mark.parametrize("path", [MOLECULE_CI_DOCKERFILE, TLS_PROBE_DOCKERFILE],
+                             ids=["molecule-ci", "tls-probe"])
+    def test_the_static_cli_sha512_matches_the_template(self, path, arch):
+        """Each image checks a SHA-512 exactly when the template default carries one."""
+        dockerfile = path.read_text()
+        expected = template_input_default(DOCKER_BUILD_TEMPLATE, f"docker_cli_sha512_{arch}")
+        if expected:
+            assert re.search(rf"{arch}\).*DOCKER_SHA512={expected}", dockerfile)
+        else:
+            assert "DOCKER_SHA512" not in dockerfile, (
+                f"{path} checks a SHA-512 the template does not pin"
+            )
 
 
 def _scenario_adguard_pins() -> dict[str, str]:
@@ -415,6 +463,8 @@ class TestContractIsDocumented:
             DOCKER_DIND_TEMPLATE,
             MOLECULE_CI_DOCKERFILE,
             MOLECULE_TEST_DOCKERFILE,
+            TLS_PROBE_DOCKERFILE,
+            TLS_SMOKE_TEMPLATE,
             FETCH_TOOLS,
             SHELLCHECK_TEMPLATE,
             TERRAFORM_TEMPLATE,

@@ -57,6 +57,18 @@ spec:
     flux_sha256:
       default: "b4d22673e9246cbd628881f1a9ef3b090085dced291e42d804555cee8e8d42c5"
       description: sha256 of the flux_version linux-amd64 tarball; moves with it.
+    kubeconform_sha512:
+      default: ""
+      description: >-
+        Optional SHA-512 pins of the same four tarballs, each checked beside
+        its sha256 when set. Empty checks the sha256 alone, as before; held
+        equal to scripts/ci-fetch-tools.py's sha512 by tests/test_pin_parity.py.
+    kustomize_sha512:
+      default: ""
+    helm_sha512:
+      default: ""
+    flux_sha512:
+      default: ""
     pyyaml_version:
       default: "6.0.3"
       description: >-
@@ -203,6 +215,10 @@ spec:
     HELM_SHA256: "$[[ inputs.helm_sha256 ]]"
     FLUX_VERSION: "$[[ inputs.flux_version ]]"
     FLUX_SHA256: "$[[ inputs.flux_sha256 ]]"
+    KUBECONFORM_SHA512: "$[[ inputs.kubeconform_sha512 ]]"
+    KUSTOMIZE_SHA512: "$[[ inputs.kustomize_sha512 ]]"
+    HELM_SHA512: "$[[ inputs.helm_sha512 ]]"
+    FLUX_SHA512: "$[[ inputs.flux_sha512 ]]"
     PYYAML_VERSION: "$[[ inputs.pyyaml_version ]]"
     K8S_VERSION_INPUT: "$[[ inputs.k8s_version ]]"
     KUSTOMIZE_PATH: "$[[ inputs.kustomize_path ]]"
@@ -232,20 +248,21 @@ spec:
         TOOLS_CACHE="${CI_PROJECT_DIR}/.cache/flux-lint-tools"
         TOOLS_BIN=/usr/local/bin
         mkdir -p "$TOOLS_CACHE"
-        fetch_verified() { # <file> <url> <sha256>
+        fetch_verified() { # <file> <url> <sha256> <sha512, empty when unpinned>
           if ! echo "$3  $TOOLS_CACHE/$1" | sha256sum -c - >/dev/null 2>&1; then
             curl -fsSL -o "$TOOLS_CACHE/$1" "$2"
             echo "$3  $TOOLS_CACHE/$1" | sha256sum -c -
           fi
+          if [ -n "$4" ]; then echo "$4  $TOOLS_CACHE/$1" | sha512sum -c -; fi
         }
-        fetch_verified kubeconform.tar.gz "$KC_URL" "$KUBECONFORM_SHA256"
+        fetch_verified kubeconform.tar.gz "$KC_URL" "$KUBECONFORM_SHA256" "$KUBECONFORM_SHA512"
         tar xzf "$TOOLS_CACHE/kubeconform.tar.gz" -C "$TOOLS_BIN" kubeconform
-        fetch_verified kustomize.tar.gz "$KZ_URL" "$KUSTOMIZE_SHA256"
+        fetch_verified kustomize.tar.gz "$KZ_URL" "$KUSTOMIZE_SHA256" "$KUSTOMIZE_SHA512"
         tar xzf "$TOOLS_CACHE/kustomize.tar.gz" -C "$TOOLS_BIN" kustomize
-        fetch_verified helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_SHA256"
+        fetch_verified helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_SHA256" "$HELM_SHA512"
         tar xzf "$TOOLS_CACHE/helm.tar.gz" -C "$TOOLS_BIN" --strip-components=1 linux-amd64/helm
         FLUX_URL="https://github.com/fluxcd/flux2/releases/download/v${FLUX_VERSION}/flux_${FLUX_VERSION}_linux_amd64.tar.gz"
-        fetch_verified flux.tar.gz "$FLUX_URL" "$FLUX_SHA256"
+        fetch_verified flux.tar.gz "$FLUX_URL" "$FLUX_SHA256" "$FLUX_SHA512"
         tar xzf "$TOOLS_CACHE/flux.tar.gz" -C "$TOOLS_BIN" flux
         kubeconform -v && kustomize version && helm version --short && flux --version \
           && envsubst --version | head -1
@@ -256,13 +273,14 @@ spec:
         export TOOLS_BIN="$CI_PROJECT_DIR/.bin"
         mkdir -p "$TOOLS_BIN"
         DL_DIR="$(mktemp -d)"
-        fetch_verified() { # <file> <url> <sha256>
+        fetch_verified() { # <file> <url> <sha256> <sha512, empty when unpinned>
           python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$2" "$DL_DIR/$1"
           echo "$3  $DL_DIR/$1" | sha256sum -c -
+          if [ -n "$4" ]; then echo "$4  $DL_DIR/$1" | sha512sum -c -; fi
         }
-        fetch_verified kubeconform.tar.gz "$KC_URL" "$KUBECONFORM_SHA256"
+        fetch_verified kubeconform.tar.gz "$KC_URL" "$KUBECONFORM_SHA256" "$KUBECONFORM_SHA512"
         tar xzf "$DL_DIR/kubeconform.tar.gz" -C "$TOOLS_BIN" kubeconform
-        fetch_verified kustomize.tar.gz "$KZ_URL" "$KUSTOMIZE_SHA256"
+        fetch_verified kustomize.tar.gz "$KZ_URL" "$KUSTOMIZE_SHA256" "$KUSTOMIZE_SHA512"
         tar xzf "$DL_DIR/kustomize.tar.gz" -C "$TOOLS_BIN" kustomize
         export PATH="$TOOLS_BIN:$PATH"
         kubeconform -v && kustomize version

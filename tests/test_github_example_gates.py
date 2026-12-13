@@ -411,3 +411,69 @@ class TestDocLinksJob:
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "1"
+
+
+TOOL_STEPS = {
+    # env prefix -> (job, step)
+    "KUSTOMIZE": ("flux-lint", "Install kustomize + kubeconform (sha256-verified)"),
+    "SHELLCHECK": ("shellcheck", "Install shellcheck (sha256-verified)"),
+    "GITLEAKS": ("secret-detection", "Install gitleaks (sha256-verified)"),
+}
+
+
+def _install(tmp_path: Path, job: str, step: str, payload: bytes, **pins: str):
+    """One install step with curl writing `payload` and tar recording itself."""
+    import hashlib
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do case "$prev" in -o) out="$arg" ;; esac; prev=$arg; done\n'
+        f'printf %s {payload.decode()!r} > "$out"\n'
+    )
+    (bin_dir / "tar").write_text(f'#!/bin/sh\necho tar >> "{tmp_path}/tar-ran"\n')
+    for name in ("curl", "tar"):
+        (bin_dir / name).chmod(0o755)
+    env = {name: str(value) for name, value in yaml.safe_load(WORKFLOW.read_text())["env"].items()}
+    for prefix in ("KUSTOMIZE", "KUBECONFORM", "SHELLCHECK", "GITLEAKS"):
+        env[f"{prefix}_SHA256"] = hashlib.sha256(payload).hexdigest()
+    env.update(pins)
+    env["RUNNER_TEMP"] = str(tmp_path)
+    env["GITHUB_PATH"] = str(tmp_path / "github-path")
+    return _bash(_run_script(job, step), tmp_path, bin_dir, **env)
+
+
+class TestSha512PinsBesideTheSha256:
+    """The example checks a SHA-512 pin when set; empty keeps the sha256 alone."""
+
+    @pytest.mark.parametrize("prefix", ["KUSTOMIZE", "KUBECONFORM", "SHELLCHECK", "GITLEAKS"])
+    def test_each_sha512_pin_ships_empty(self, prefix):
+        assert _workflow_env(f"{prefix}_SHA512") == ""
+
+    @pytest.mark.parametrize("prefix", sorted(TOOL_STEPS))
+    def test_empty_sha512_pins_install_as_before(self, tmp_path, prefix):
+        job, step = TOOL_STEPS[prefix]
+        result = _install(tmp_path, job, step, b"payload")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").exists()
+
+    @pytest.mark.parametrize("prefix", sorted(TOOL_STEPS))
+    def test_a_mismatched_sha512_aborts_before_tar(self, tmp_path, prefix):
+        job, step = TOOL_STEPS[prefix]
+        result = _install(tmp_path, job, step, b"payload", **{f"{prefix}_SHA512": "0" * 128})
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (tmp_path / "tar-ran").exists()
+
+    @pytest.mark.parametrize("prefix", sorted(TOOL_STEPS))
+    def test_a_matching_sha512_installs(self, tmp_path, prefix):
+        import hashlib
+
+        job, step = TOOL_STEPS[prefix]
+        good = hashlib.sha512(b"payload").hexdigest()
+        pins = {f"{prefix}_SHA512": good}
+        if prefix == "KUSTOMIZE":
+            pins["KUBECONFORM_SHA512"] = good
+        result = _install(tmp_path, job, step, b"payload", **pins)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "tar-ran").exists()

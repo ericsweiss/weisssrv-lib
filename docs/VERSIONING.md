@@ -286,6 +286,17 @@ moving target. Each downloaded binary is sha256-verified before use; service and
 job images are digest-pinned where they carry privilege (the DinD service, the
 AI-review image).
 
+A SHA-512 pin is accepted beside each sha256 one: the `*_sha512` inputs of
+`kubectl-setup`, `docker-dind`, `docker-build` and `flux-lint`, the `*_SHA512`
+entries of `ci/github/ci.example.yml`, and `sha512` / `TOOL_<NAME>_SHA512` in
+`scripts/ci-fetch-tools.py`. Each is checked when set and skipped when empty, so
+a consumer's jobs change only when it sets one. A new SHA-512 value is computed
+from the asset its sha256 already verifies, so it adds no new trust; the sha256
+stays as the second check. The one exception is an env override of
+`ci-fetch-tools.py`: `TOOL_<NAME>_SHA256` or `TOOL_<NAME>_SHA512` replaces that
+tool's table pins whole, so a `TOOL_<NAME>_SHA512` set alone is checked alone;
+set both to keep both ([SCRIPTS.md](SCRIPTS.md#ci-fetch-toolspy)).
+
 ### Pins asserted across files
 
 Four pin sets are duplicated across files that no single gate renders together,
@@ -304,7 +315,8 @@ so each can drift silently. `tests/test_pin_parity.py` holds them equal.
 - **`scripts/ci-fetch-tools.py`'s `TOOLS` table** — the one place a tool bump
   lands. The templates and the example workflow that install kustomize,
   kubeconform, shellcheck or terraform another way are held equal to it, so a
-  job's behaviour cannot depend on which path installed the binary.
+  job's behaviour cannot depend on which path installed the binary. The same
+  holds for its `sha512` pins, which are empty on both sides until one lands.
 
 Two dependencies deliberately move outside this discipline, and both are
 recorded where they bite: the GitLab-managed template nested by

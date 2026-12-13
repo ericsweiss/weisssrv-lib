@@ -76,6 +76,18 @@ include:
       schedule_when: "never"
       changes:
         - "docker/molecule-test/**/*"
+  # The TLS client profile smoke's job image (ci/test/tls-client-profile-smoke.yml),
+  # which consumers pin by digest; nothing in this pipeline runs it.
+  - local: /ci/build/docker-build.yml
+    inputs:
+      job_name: build-tls-probe
+      image_name: tls-probe
+      context: docker/tls-probe
+      tags: ["infrastructure"]
+      cpu_selector: "esweiss.com/cpu=modern"
+      schedule_when: "never"
+      changes:
+        - "docker/tls-probe/**/*"
   # MR-targeted molecule child pipeline. Every input default matches this repo:
   # the plan job is non-root safe and the child's jobs carry their own tags.
   - local: /ci/internal/molecule-matrix.gitlab-ci.yml
@@ -157,14 +169,16 @@ include:
       image: python:3.14-slim
       config: "--config lint/ruff.toml"
       # examples/ carries a runnable *.example.py that tests/test_examples.py
-      # loads, so it is linted like any other shipped source.
-      targets: "scripts tests cli examples kubernetes"
+      # loads, and docker/ a driver an image ships, so each is linted like any
+      # other shipped source.
+      targets: "scripts tests cli examples kubernetes docker"
       changes:
         - "scripts/**/*.py"
         - "tests/**/*.py"
         - "cli/**/*.py"
         - "examples/**/*.py"
         - "kubernetes/**/*.py"
+        - "docker/**/*.py"
         - "lint/ruff.toml"
         - ".gitlab-ci.yml"
   # changes: the template default already matches the checker's roots.
@@ -322,7 +336,7 @@ publish-image-tags:
       done
       docker info >/dev/null 2>&1 || { echo "docker daemon did not become ready"; exit 1; }
       echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-      for img in molecule-ci molecule-test; do
+      for img in molecule-ci molecule-test tls-probe; do
         ref="${CI_REGISTRY_IMAGE}/${img}"
         src=""
         # Only an absent tag falls through to the next source; any other pull

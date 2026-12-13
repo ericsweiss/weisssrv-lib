@@ -2,7 +2,7 @@
 """Assert every checksum pin still matches the artefact its version pin names.
 
 Downloads the artefact at `checksum_url`, rendered at the pinned version, and compares
-its sha256 to `checksum_var`. Needs network egress. Usage and exits: docs/SCRIPTS.md.
+its sha256 (sha512 for a SHA-512 pin) to `checksum_var`; needs network. See docs/SCRIPTS.md.
 """
 from __future__ import annotations
 
@@ -93,6 +93,19 @@ def _lookup(vars_data: dict, key: str) -> str:
     return str(node)
 
 
+def pin_algorithm(pin: str) -> tuple[str, str]:
+    """(algorithm, hex) of a pin: `sha512:` or 128 hex digits is SHA-512; any
+    other value reads as sha256, as it always has."""
+    value = pin.strip()
+    prefix, _, rest = value.partition(":")
+    if rest and prefix.lower() == "sha512":
+        return "sha512", rest.strip().lower()
+    hexdigits = value.split(":", 1)[-1].strip().lower()
+    if not rest and len(hexdigits) == 128:
+        return "sha512", hexdigits
+    return "sha256", hexdigits
+
+
 def fetch(url: str) -> bytes:
     """The artefact bytes. Raises ConfigError on anything but a clean fetch."""
     if not url.startswith("https://"):
@@ -123,11 +136,12 @@ def violations(
                 f"{name}: checksum_url {entry['checksum_url']!r} is not a usable "
                 f"format string ({exc}); only {{version}} is substituted"
             ) from exc
-        actual = hashlib.sha256(fetcher(url)).hexdigest()
-        if expected.split(":", 1)[-1].strip().lower() != actual:
+        algorithm, pinned = pin_algorithm(expected)
+        actual = hashlib.new(algorithm, fetcher(url)).hexdigest()
+        if pinned != actual:
             out.append(
                 f"{name}: {entry['checksum_var']} is {expected}, but {url} "
-                f"hashes to sha256:{actual} — recompute the pin"
+                f"hashes to {algorithm}:{actual} — recompute the pin"
             )
     return out
 

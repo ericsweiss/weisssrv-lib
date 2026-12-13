@@ -219,7 +219,7 @@ python3 -m pytest tests cli/tests -q     # scripts + CLI tests
 # same target set the pipeline's yaml-lint job passes
 yamllint -c lint/yamllint-self.yml ci/ lint/ ansible_collections/ .gitlab/ examples/ scripts/ docker/ .gitlab-ci.yml .pre-commit-config.yaml
 shellcheck --severity=warning --exclude=SC1091,SC2034 scripts/*.sh
-ruff check --config lint/ruff.toml scripts tests cli examples kubernetes
+ruff check --config lint/ruff.toml scripts tests cli examples kubernetes docker
 gitleaks detect --no-git --config lint/gitleaks.toml   # what CI's secret_detection runs
 # YAML smoke over every CI template (tests/test_render_templates.py does the
 # full render; `!reference` needs a loader that knows the tag)
@@ -249,12 +249,14 @@ The library's own pipeline (`.gitlab-ci.yml`) runs those by **including its own
 templates** (`include: local:`), so every template is rendered and executed by
 the MR that changes it, plus a YAML-parse smoke over every CI template. Keep it
 that way: a new job here should be a new template plus an include, not an inline
-job. Six groups of templates have no library-side workload and are first rendered
+job. Seven groups of templates have no library-side workload and are first rendered
 in a consumer — `ci/validate/flux-lint.yml`, the two consumer-only lint gates
 (`ci/lint/runbook-anchors.yml`, `ci/lint/terraform-tflint.yml`), the two drift
 detectors (`ci/validate/terraform-drift-plan.yml`,
 `ci/validate/cluster-drift-plan.yml`), the `ci/templates/` fragments,
-`ci/maintenance/version-bump-bot.yml`, and `ci/deploy/*`. The reason for each is in
+`ci/maintenance/version-bump-bot.yml`, `ci/test/tls-client-profile-smoke.yml`
+(which needs client images and profiles only a consumer has), and `ci/deploy/*`.
+The reason for each is in
 [docs/INCLUDE-CONTRACT.md](docs/INCLUDE-CONTRACT.md). Merging to `main` runs
 `ci/release/semantic-release.yml`, which cuts the tag consumers pin.
 

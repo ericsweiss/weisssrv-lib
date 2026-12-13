@@ -62,6 +62,34 @@ class TestViolations:
             gate.violations([ENTRY], {"k3s_version": "", "k3s_install_script_checksum": "x"}, fetcher)
 
 
+INSTALLER_SHA512 = hashlib.sha512(INSTALLER).hexdigest()
+
+
+class TestSha512Pins:
+    """A SHA-512 pin is read beside the sha256 form; sha256 pins are unchanged."""
+
+    def test_a_prefixed_sha512_pin_is_accepted(self):
+        assert gate.violations(
+            [ENTRY], vars_data(f"sha512:{INSTALLER_SHA512}"), fetcher) == []
+
+    def test_a_bare_sha512_pin_is_accepted(self):
+        assert gate.violations([ENTRY], vars_data(INSTALLER_SHA512), fetcher) == []
+
+    def test_a_stale_sha512_pin_is_reported_as_sha512(self):
+        found = gate.violations([ENTRY], vars_data("sha512:" + "0" * 128), fetcher)
+        assert len(found) == 1
+        assert f"sha512:{INSTALLER_SHA512}" in found[0]
+
+    def test_a_sha256_value_under_a_sha512_prefix_is_stale(self):
+        """The prefix names the algorithm; a digest of the other one never passes."""
+        found = gate.violations([ENTRY], vars_data(f"sha512:{INSTALLER_SHA}"), fetcher)
+        assert len(found) == 1
+
+    def test_a_stale_sha256_pin_still_names_sha256(self):
+        found = gate.violations([ENTRY], vars_data("sha256:" + "0" * 64), fetcher)
+        assert f"sha256:{INSTALLER_SHA}" in found[0]
+
+
 class TestChecksumEntries:
     def test_entries_without_a_checksum_pin_are_ignored(self):
         assert gate.checksum_entries({"services": [{"name": "x", "var_name": "x_version"}]}) == []

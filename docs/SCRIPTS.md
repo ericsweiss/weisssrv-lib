@@ -68,7 +68,7 @@ Example configs for every script live in [`../examples/`](../examples/).
 | [`check-vendored-copies.py`](#check-vendored-copiespy-pyyaml) | a consumer's vendored and forked copies against a library checkout | the consumer's manifest | neutral |
 | [`check-version-checksums.py`](#check-version-checksumspy-pyyaml) | every checksum pin the version registry declares (network) | the version registry | neutral |
 | [`check-versions.py`](#check-versionspy-pyyaml-not-required) | multi-source version discovery against a repo's pins | `version-registry.example.py` | neutral |
-| [`ci-fetch-tools.py`](#ci-fetch-toolspy) | installs the pinned CI tool binaries into a workspace bin, sha256-verified (network) | env | neutral |
+| [`ci-fetch-tools.py`](#ci-fetch-toolspy) | installs the pinned CI tool binaries into a workspace bin, sha256-verified and sha512-verified where pinned (network) | env | neutral |
 | `ci-run-check.sh` | sourceable `run_check` / `run_check_summary` driver for a consolidated gate job | n/a | neutral |
 | `ci_playbook_invocations.py` | importable argv walk over a job script's `ansible-playbook` calls | n/a | gitlab-only |
 | `ci_yaml.py` | importable loader for a CI file using GitLab's `!` tags | n/a | gitlab-only |
@@ -107,6 +107,7 @@ Example configs for every script live in [`../examples/`](../examples/).
 | [`version-bump-mr.py`](#version-bump-mrpy) | keeps one open bot MR in sync with the version pins | flags | gitlab-only |
 | [`version-check-ci.py`](#version-check-cipy) | CI wrapper: report artifact + refreshed MR comment | the version registry | neutral core |
 | [`wait-for-reloader-roll.sh`](#wait-for-reloader-rollsh) | waits for Reloader to roll a Deployment after its ConfigMap was patched | args | neutral |
+| [`with-tls-profile.sh`](#with-tls-profilesh) | runs one command with `OPENSSL_CONF` set to one TLS client profile | args + env | neutral |
 
 ## Forge coupling
 
@@ -2768,8 +2769,11 @@ scripts/check-deploy-preflight.py --require-tag-selections
 Verifies every checksum pin the version registry declares. An entry carrying
 `checksum_var` + `checksum_url` couples a hash in the vars file to a version in
 the same file; the gate renders the URL at the pinned version, downloads it and
-compares the sha256. Accepts `sha256:<hex>` or bare hex. Declaring one half of
-the pair, or pairing it with a `version_file` pin, is an operator error.
+compares the sha256. Accepts `sha256:<hex>` or bare hex. A SHA-512 pin is
+accepted too, as `sha512:<hex>` or 128 bare hex digits, and compared with the
+artefact's sha512; the prefix names the algorithm, so a sha256 value under a
+`sha512:` label is stale. Declaring one half of the pair, or pairing it with a
+`version_file` pin, is an operator error.
 
 Needs network egress, so wire it into a CI lint job rather than an offline gate.
 `checksum_url` must be `https://`; a plaintext fetch is refused. The registry
@@ -2791,7 +2795,8 @@ check-version-checksums.py [--config scripts/version-registry.py]
 Installs pinned CI tool binaries into a workspace bin, with no root and no
 package manager, for the jobs that run as an unprivileged user on an image
 where `apt` is unavailable. Each tool carries a version, a linux-amd64 asset URL
-and the sha256 of that exact asset. The download is verified before anything is
+and the sha256 of that exact asset, and may carry a sha512 of it too. Every pin
+a tool carries is checked; the download is verified before anything is
 extracted, only the one named member comes out of an archive, and the binary is
 renamed into place once it is complete. Stdlib only; needs network egress.
 
@@ -2799,8 +2804,10 @@ renamed into place once it is complete. Stdlib only; needs network egress.
 ci-fetch-tools.py [--dir DIR] [--list] [--force] TOOL...
 ```
 
-Tools: `amtool`, `flux`, `jq`, `kubeconform`, `kustomize`, `promtool`,
+Tools: `amtool`, `crane`, `flux`, `jq`, `kubeconform`, `kustomize`, `promtool`,
 `shellcheck`, `task`, `terraform`. Each prints one line on success, `jq 1.8.2 -> /path/.bin/jq`.
+`crane` (go-containerregistry) carries both pins; the others carry a sha256
+alone, so their checks are what they were before SHA-512 pins existed.
 
 - **`DIR` defaults to `$CI_PROJECT_DIR/.bin`**, else `./.bin`, and is created if
   missing. **The caller adds `DIR` to `PATH`**: the script installs binaries and
@@ -2825,21 +2832,30 @@ Tools: `amtool`, `flux`, `jq`, `kubeconform`, `kustomize`, `promtool`,
   caller's own path — still installs. The binary's own path is replaced
   whatever stands there, the rename taking the link rather than its target.
 - **Each install also stamps `DIR/<name>.version`** with the effective version,
-  the asset's sha256 and the sha256 of the installed binary. It lands after the
-  binary, so an interrupted install reads as absent. `--force` re-installs
-  regardless, and a job can call the script repeatedly.
+  the asset's sha256 (`-` when it has none) and the sha256 of the installed
+  binary, followed by the asset's sha512 when one is pinned, so adding a pin
+  re-checks the install. A tool pinned by sha256 alone keeps the three-field
+  stamp. It lands after the binary, so an interrupted install reads as absent.
+  `--force` re-installs regardless, and a job can call the script repeatedly.
 - **The pinned versions are this script's own**, not a consumer's, and they are
   not site data — the same pins serve every consumer. A consumer re-pins one
   tool with `TOOL_<NAME>_VERSION` and `TOOL_<NAME>_SHA256` (the name
   upper-cased, so `TOOL_JQ_VERSION` and `TOOL_JQ_SHA256`) rather than forking
-  the file.
-- **An overridden version needs its own checksum.** Setting the version alone
-  is an operator error, because the table's sha256 belongs to the version the
-  table names and would reject the asset that arrives.
-- `--list` prints the table — name, version, sha256 prefix — with any env
-  override already applied, and exits 0. It takes no tool argument.
+  the file, and adds or replaces a SHA-512 with `TOOL_<NAME>_SHA512`.
+- **Env pins replace the table's pins for that tool, whole.** Setting either
+  `TOOL_<NAME>_SHA256` or `TOOL_<NAME>_SHA512` drops both table pins, so a table
+  value never meets an asset it was not computed from; set both to keep both
+  checks.
+- **An overridden version needs its own checksum.** Setting the version without
+  `TOOL_<NAME>_SHA256` or `TOOL_<NAME>_SHA512` is an operator error, because the
+  table's pins belong to the version the table names and would reject the asset
+  that arrives. A tool left with no pin at all is refused before any download.
+- `--list` prints the table — name, version, sha256 prefix, sha512 prefix (`-`
+  where none is pinned) — with any env override already applied, and exits 0.
+  It takes no tool argument.
 - **Exit codes:** 0 on success, 2 on an unknown tool name (the message lists the
-  known ones), a download failure naming the URL, a sha256 mismatch, an archive
+  known ones), a download failure naming the URL, a sha256 or sha512 mismatch, a
+  tool with no pin, an archive
   whose named member is missing or escapes the archive, a cache path that is a
   symlink or resolves outside `DIR`, or a half-made override. A mismatch leaves
   no file in `DIR`.
@@ -3489,6 +3505,38 @@ scripts/wait-for-reloader-roll.sh ns app "$gen" 60 provider
 - The failure message's remedy deletes the pod rather than running `rollout
   restart`: the `restartedAt` annotation reads as drift to the
   kustomize-controller, which reverts it and undoes the restart.
+
+### `with-tls-profile.sh`
+
+Runs one command with `OPENSSL_CONF` pointing at one TLS client profile, for
+that command only, so a job applies a profile per command rather than job-wide.
+
+```bash
+scripts/with-tls-profile.sh pq-strict-v1 curl -fsSL -o artefact.tar.gz "$URL"
+```
+
+- The profile is `<dir>/<profile>.cnf`, with `<dir>` from
+  `$WEISSSRV_TLS_PROFILE_DIR` (a consumer's own checkout of the profile files)
+  or else `/etc/weisssrv/tls` (the runner volume's mount path). A relative
+  `<dir>` is taken from the caller's working directory and exported absolute,
+  so a command that changes directory still reads the same file.
+- **A missing, unreadable or empty file fails the job (exit 2) before the
+  command runs.** OpenSSL treats a file it cannot read as no policy and keeps
+  its own defaults without a word, so the wrapper is where that fail-open is
+  closed. A profile name that is not a plain name (`[A-Za-z0-9._-]`, no
+  leading dot, no `/`) is refused the same way.
+- The command's exit status, stdout and arguments pass through unchanged; the
+  wrapper writes one line to stderr naming the profile and its path. A caller's
+  own `OPENSSL_CONF` is replaced for that command.
+- Only OpenSSL-based clients read the file (curl, Python, Node through
+  `nodejs_conf`, and git only where its libcurl is built on OpenSSL, as on
+  Alpine). Debian's git links libcurl-gnutls and ignores the file without a
+  word, so prove each job image with `ci/test/tls-client-profile-smoke.yml`
+  before relying on the wrapper there. A Node client on a restricted profile
+  also needs `NODE_OPTIONS=--tls-cipher-list=TLS_AES_256_GCM_SHA384`, which the
+  wrapper does not set.
+- **Exit codes:** the command's own, or 2 when the wrapper refuses (usage, name,
+  file).
 
 ### `supervised-apply-guard.sh`
 
