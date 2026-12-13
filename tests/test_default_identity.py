@@ -97,12 +97,17 @@ def test_identical_refs_pass(probe, probe_row, probe_base):
 
 
 def test_the_scenario_render_carries_the_scenario_and_the_row(probe_base):
+    # The stand-ins as molecule loads them: group_vars/all over a stand-in
+    # group's inline var, a stand-in's host_vars over its group's, the platform
+    # first in a group it shares with a stand-in, and the stand-ins sorted.
     assert probe_base.renders[("scenario", "probe.conf.j2")].decode().splitlines()[1:] == [
         "enabled=True",
         "port=8080",
         "name=from-the-inventory",
         "greeting=from-the-converge-play",
         "host=probe-host",
+        "nodes=identity-probe-host,probe-node-a",
+        "peers=probe-peer-a:8081,probe-peer-b:7777",
         "footer=8080",
     ]
 
@@ -114,9 +119,45 @@ def test_the_defaults_render_carries_only_the_defaults_and_the_row(probe_base):
         "name=from-the-row",
         "greeting=hello",
         "host=probe-host",
+        "nodes=",
+        "peers=",
         "verbose=on",
         "footer=8080",
     ]
+
+
+def _scenario_dir(tmp_path: Path, inventory: str) -> Path:
+    role = tmp_path / "probe"
+    (role / "molecule" / "default").mkdir(parents=True)
+    (role / "molecule" / "default" / "molecule.yml").write_text(
+        "platforms:\n  - name: probe-host\nprovisioner:\n  inventory:\n" + inventory,
+        encoding="utf-8")
+    (role / "molecule" / "default" / "converge.yml").write_text(
+        "- hosts: all\n  roles:\n    - probe\n", encoding="utf-8")
+    return role
+
+
+@pytest.mark.parametrize("inventory, message", [
+    pytest.param("    hosts: [probe-peer]\n", "hosts is a mapping", id="hosts-not-a-mapping"),
+    pytest.param("    links:\n      hosts: ../hosts\n", r"inventory keys \['links'\]", id="links"),
+])
+def test_a_molecule_inventory_the_harness_cannot_reproduce_is_refused(tmp_path, inventory, message):
+    row = harness.Row(tmp_path / "probe.yml", "probe", "v0.0.1")
+    with pytest.raises(harness.RowError, match=message):
+        harness._scenario(row, _scenario_dir(tmp_path, inventory))
+
+
+def test_stand_in_hosts_and_their_groups_reach_the_scenario(tmp_path):
+    role = _scenario_dir(tmp_path, (
+        "    group_vars:\n      peers: {peer_port: 1}\n      unused: {x: 2}\n"
+        "    host_vars:\n      probe-host: {y: 4}\n      peer-a: {peer_port: 5}\n"
+        "    hosts:\n      peers:\n        hosts:\n          peer-a: {peer_port: 3}\n"))
+    scenario = harness._scenario(harness.Row(tmp_path / "probe.yml", "probe", "v0.0.1"), role)
+    assert scenario.hosts == {"peers": {"hosts": {"peer-a": {"peer_port": 3}}}}
+    assert scenario.groups == ()
+    assert scenario.group_vars == {"all": {}, "peers": {"peer_port": 1}, "unused": {"x": 2}}
+    # Molecule writes a host_vars file for every host, a stand-in's included.
+    assert scenario.host_vars == {"probe-host": {"y": 4}, "peer-a": {"peer_port": 5}}
 
 
 def test_a_one_byte_template_change_fails_p1(probe, probe_row, probe_base):

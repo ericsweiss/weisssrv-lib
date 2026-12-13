@@ -60,11 +60,16 @@ policy_out: ACCEPT
 
 [group sg-dns]
 
+{# Inbound :853 only. The resolvers' own upstream DoT leaves under their guest
+   policy_out; sg-host-egress (nodes) and sg-smtp-relay (the relay) keep their
+   own :853 OUT rules. #}
+{% if proxmox_firewall_dns_dot_listener | default(true) | bool %}
 # DoT (DNS over TLS)
 IN ACCEPT -source +dc/admin_ts -p udp -dport 853 -log nolog
 IN ACCEPT -source +dc/admin_lan -p udp -dport 853 -log nolog
 IN ACCEPT -source +dc/admin_ts -p tcp -dport 853 -log nolog
 IN ACCEPT -source +dc/admin_lan -p tcp -dport 853 -log nolog
+{% endif %}
 {# Resolver admin surfaces. Both port and source sets are site data: a
    plaintext admin API carries a reusable credential, so a scraper reaching it
    from the cluster has to be declared rather than inherited. #}

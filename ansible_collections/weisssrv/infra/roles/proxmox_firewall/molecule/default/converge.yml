@@ -67,6 +67,22 @@
         proxmox_firewall_host_extra_groups:
           - sg-example-web
 
+    # The DoT and SMB switches' off arms through the role, into their own stub
+    # tree and staging dir; clearing the run-once fact lets cluster.fw render.
+    - name: Clear the cluster run-once fact for the switches-off render
+      ansible.builtin.set_fact:
+        _proxmox_firewall_cluster_done: false
+
+    - name: Re-include proxmox_firewall with the DoT listener and SMB group off
+      ansible.builtin.include_role:
+        name: weisssrv.infra.proxmox_firewall
+      vars:
+        proxmox_firewall_config_dir: /tmp/pve-firewall-switches-off/firewall
+        proxmox_firewall_node_dir: /tmp/pve-firewall-switches-off/nodes
+        proxmox_firewall_staging_dir: /var/lib/pve-firewall-ansible-switches-off
+        proxmox_firewall_dns_dot_listener: false
+        proxmox_firewall_storage_smb_server: false
+
     - name: Re-include proxmox_firewall for a guest whose group list is empty
       tags: [molecule-idempotence-notest]
       ansible.builtin.include_role:
@@ -205,12 +221,19 @@
     # each other's content every run and neither could report no change.
     proxmox_firewall_staging_dir: /var/lib/pve-firewall-ansible-smtp-empty
   tasks:
-    # The empty relay scope is a fact, not a play var: assert_cluster_scope.yml
-    # compares it with hostvars[delegate], which never carries play vars.
-    - name: Clear the cluster run-once fact and empty the relay client scope
+    - name: Clear the cluster run-once fact for the empty relay scope render
       ansible.builtin.set_fact:
         _proxmox_firewall_cluster_done: false
+
+    # A fact on every inventory host, not a play var: assert_cluster_scope.yml
+    # reads hostvars, which never carry play vars, and fails a value that only
+    # some hosts hold.
+    - name: Empty the relay client scope on every inventory host
+      ansible.builtin.set_fact:
         proxmox_firewall_smtp_relay_sources: []
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop: "{{ groups['all'] }}"
 
     - name: Re-include proxmox_firewall with no relay client scope
       ansible.builtin.include_role:
@@ -238,13 +261,19 @@
       changed_when: false
 
   tasks:
-    # The empty relay scope is a fact, not a play var: a play var is invisible
-    # in hostvars[delegate], so it fails the cluster-scope guard rather than
-    # the relay guard this play drives.
-    - name: Clear the cluster run-once fact and empty the relay client scope
+    - name: Clear the cluster run-once fact for the relay guard case
       ansible.builtin.set_fact:
         _proxmox_firewall_cluster_done: false
+
+    # On every inventory host, the guest added above included: set on fewer,
+    # the empty scope fails the cluster-scope guard, not the relay guard this
+    # play drives.
+    - name: Empty the relay client scope on every inventory host, the relay guest included
+      ansible.builtin.set_fact:
         proxmox_firewall_smtp_relay_sources: []
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop: "{{ groups['all'] }}"
 
     - name: Result directory
       ansible.builtin.file:
@@ -441,3 +470,235 @@
         content: |
           {"gate_fired":
            {{ proxmox_firewall_scenario_compile_gate_fired | to_json }}}
+
+# Eighth play: the exporter-token inputs, through the role's own pveum reconcile
+# against a stub that records every call. The firewall itself is off, so the
+# reconcile is all that runs; the pinned delegate is the platform with the stub.
+- name: Converge — exporter token inputs
+  hosts: proxmox-firewall-test
+  become: true
+  vars:
+    proxmox_firewall_delegate_host: proxmox-firewall-test
+  tasks:
+    - name: Result directory
+      ansible.builtin.file:
+        path: /tmp/molecule-results
+        state: directory
+        mode: "0755"
+
+    - name: Assume the token lifetime check passed the malformed lifetime
+      tags: [molecule-idempotence-notest]
+      ansible.builtin.set_fact:
+        proxmox_firewall_scenario_token_check_fired: false
+
+    # Tagged: every case creates a token on the stub, which the idempotence
+    # replay would report as a change.
+    - name: Exporter token cases against a pveum stub
+      tags: [molecule-idempotence-notest]
+      block:
+        - name: Install a pveum stub that records its arguments and lists nothing
+          ansible.builtin.copy:
+            dest: /usr/local/bin/pveum
+            mode: "0755"
+            content: |
+              #!/bin/sh
+              echo "$*" >> /tmp/pveum-calls.log
+              case " $* " in
+                *" list "*) echo '[]' ;;
+              esac
+
+        - name: Empty the pveum stub log — defaults
+          ansible.builtin.copy:
+            dest: /tmp/pveum-calls.log
+            content: ""
+            mode: "0644"
+
+        - name: Clear the run-once reconcile fact on the delegate — defaults
+          ansible.builtin.set_fact:
+            _proxmox_firewall_pveum_done: false
+
+        - name: Token case — every input at its default
+          ansible.builtin.include_role:
+            name: weisssrv.infra.proxmox_firewall
+          vars:
+            proxmox_firewall_enabled: false
+            proxmox_firewall_skip_pveum: false
+
+        - name: Keep the pveum calls of the default case
+          ansible.builtin.copy:
+            src: /tmp/pveum-calls.log
+            dest: /tmp/molecule-results/fw-token-default.log
+            remote_src: true
+            mode: "0644"
+
+        - name: Empty the pveum stub log — creation off
+          ansible.builtin.copy:
+            dest: /tmp/pveum-calls.log
+            content: ""
+            mode: "0644"
+
+        - name: Clear the run-once reconcile fact on the delegate — creation off
+          ansible.builtin.set_fact:
+            _proxmox_firewall_pveum_done: false
+
+        - name: Token case — creation off
+          ansible.builtin.include_role:
+            name: weisssrv.infra.proxmox_firewall
+          vars:
+            proxmox_firewall_enabled: false
+            proxmox_firewall_skip_pveum: false
+            proxmox_firewall_exporter_token_create: false
+
+        - name: Keep the pveum calls of the creation-off case
+          ansible.builtin.copy:
+            src: /tmp/pveum-calls.log
+            dest: /tmp/molecule-results/fw-token-off.log
+            remote_src: true
+            mode: "0644"
+
+        - name: Empty the pveum stub log — separated token
+          ansible.builtin.copy:
+            dest: /tmp/pveum-calls.log
+            content: ""
+            mode: "0644"
+
+        - name: Clear the run-once reconcile fact on the delegate — separated token
+          ansible.builtin.set_fact:
+            _proxmox_firewall_pveum_done: false
+
+        - name: Token case — a separated token with a lifetime
+          ansible.builtin.include_role:
+            name: weisssrv.infra.proxmox_firewall
+          vars:
+            proxmox_firewall_enabled: false
+            proxmox_firewall_skip_pveum: false
+            proxmox_firewall_exporter_token_privsep: true
+            proxmox_firewall_exporter_token_expire_days: 180
+
+        - name: Keep the pveum calls of the separated-token case
+          ansible.builtin.copy:
+            src: /tmp/pveum-calls.log
+            dest: /tmp/molecule-results/fw-token-privsep.log
+            remote_src: true
+            mode: "0644"
+
+        - name: Empty the pveum stub log — malformed lifetime
+          ansible.builtin.copy:
+            dest: /tmp/pveum-calls.log
+            content: ""
+            mode: "0644"
+
+        - name: Clear the run-once reconcile fact on the delegate — malformed lifetime
+          ansible.builtin.set_fact:
+            _proxmox_firewall_pveum_done: false
+
+        # Pinned to the check's own name: any other failure in the reconcile
+        # would otherwise read as the check firing.
+        - name: Token case — a lifetime that is not a whole number of days
+          tags: [molecule-idempotence-notest]
+          block:
+            - name: Re-include proxmox_firewall with a malformed token lifetime
+              ansible.builtin.include_role:
+                name: weisssrv.infra.proxmox_firewall
+              vars:
+                proxmox_firewall_enabled: false
+                proxmox_firewall_skip_pveum: false
+                proxmox_firewall_exporter_token_expire_days: six months
+          rescue:
+            - name: Record that the token lifetime check fired
+              ansible.builtin.set_fact:
+                proxmox_firewall_scenario_token_check_fired: true
+              when: >-
+                ansible_failed_task.name ==
+                'Assert the exporter token lifetime is a whole number of days'
+
+        - name: Keep the pveum calls of the malformed-lifetime case
+          ansible.builtin.copy:
+            src: /tmp/pveum-calls.log
+            dest: /tmp/molecule-results/fw-token-malformed.log
+            remote_src: true
+            mode: "0644"
+      always:
+        - name: Remove the pveum stub and its log
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /usr/local/bin/pveum
+            - /tmp/pveum-calls.log
+
+    - name: Capture the token lifetime check result
+      tags: [molecule-idempotence-notest]
+      ansible.builtin.copy:
+        dest: /tmp/molecule-results/fw-token-check.json
+        mode: "0644"
+        content: |
+          {"check_fired":
+           {{ proxmox_firewall_scenario_token_check_fired | to_json }}}
+
+# Ninth play: a guest play reaching the reconcile first, with creation off in
+# the delegate's scope only (a fact on it) and the role default in its own. It
+# is the last play, as that fact outranks the include vars of the cases above.
+- name: Converge — exporter token inputs from the delegate's scope
+  hosts: dns-01
+  gather_facts: false
+  vars:
+    proxmox_firewall_delegate_host: proxmox-firewall-test
+  tasks:
+    # Tagged: the case creates the stub and the delegate's fact afresh.
+    - name: Exporter token case from a guest play
+      tags: [molecule-idempotence-notest]
+      block:
+        - name: Install the pveum stub on the delegate — guest play
+          ansible.builtin.copy:
+            dest: /usr/local/bin/pveum
+            mode: "0755"
+            content: |
+              #!/bin/sh
+              echo "$*" >> /tmp/pveum-calls.log
+              case " $* " in
+                *" list "*) echo '[]' ;;
+              esac
+          become: true
+          delegate_to: proxmox-firewall-test
+
+        - name: Empty the pveum stub log — guest play
+          ansible.builtin.copy:
+            dest: /tmp/pveum-calls.log
+            content: ""
+            mode: "0644"
+          become: true
+          delegate_to: proxmox-firewall-test
+
+        - name: Turn creation off in the delegate's scope and clear its run-once fact
+          ansible.builtin.set_fact:
+            proxmox_firewall_exporter_token_create: false
+            _proxmox_firewall_pveum_done: false
+          delegate_to: proxmox-firewall-test
+          delegate_facts: true
+
+        - name: Token case — a guest play, creation off on the delegate only
+          ansible.builtin.include_role:
+            name: weisssrv.infra.proxmox_firewall
+          vars:
+            proxmox_firewall_enabled: false
+            proxmox_firewall_skip_pveum: false
+
+        - name: Keep the pveum calls of the guest-play case
+          ansible.builtin.copy:
+            src: /tmp/pveum-calls.log
+            dest: /tmp/molecule-results/fw-token-guest.log
+            remote_src: true
+            mode: "0644"
+          become: true
+          delegate_to: proxmox-firewall-test
+      always:
+        - name: Remove the pveum stub and its log — guest play
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /usr/local/bin/pveum
+            - /tmp/pveum-calls.log
+          become: true
+          delegate_to: proxmox-firewall-test

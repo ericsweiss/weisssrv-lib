@@ -23,8 +23,9 @@ network groupings, Security Groups for reusable rule sets, and the
 
 - Per-host enable + base group references (`sg-pve-cluster`, `sg-host-admin`,
   `sg-metrics`; a node whose `proxmox_role` equals
-  `proxmox_firewall_storage_role_name` also gets `sg-nfs-server` and
-  `sg-smb-server`), plus anything in `proxmox_firewall_host_extra_groups`
+  `proxmox_firewall_storage_role_name` also gets `sg-nfs-server` and, unless
+  `proxmox_firewall_storage_smb_server` is false, `sg-smb-server`), plus
+  anything in `proxmox_firewall_host_extra_groups`
 - Optional egress allowlist + trailing `OUT DROP` (see "Egress filtering")
 - Inbound drop logging via `proxmox_firewall_log_level_in`
 - Which firewall implementation the node runs, via `proxmox_firewall_nftables`
@@ -46,10 +47,35 @@ network groupings, Security Groups for reusable rule sets, and the
 ### Monitoring user and API token (pveum)
 
 Creates `monitoring@pve`, grants `PVEAuditor` at `/`, and creates the
-`monitoring@pve!exporter` token (`--privsep 0`) — once per invocation,
-cluster-wide. The secret is printed only at creation; the role discards it
-(`no_log`) and prints how to recover it (`/etc/pve/priv/token.cfg`) or rotate it
-into the secret store the exporters read.
+`monitoring@pve!exporter` token — once per invocation, cluster-wide. The secret
+is printed only at creation; the role discards it (`no_log`) and prints how to
+recover it (`/etc/pve/priv/token.cfg`) or rotate it into the secret store the
+exporters read.
+
+Three inputs govern the token, read from the cluster-task delegate's scope (see
+"Variable scope"), and their defaults create it as the role always has
+(`--privsep 0`, no expiry):
+
+- `proxmox_firewall_exporter_token_create: false` creates no token. The user and
+  its ACL are still reconciled, so a token made another way can use them. An
+  existing `exporter` token is left in place: the role never deletes one.
+- `proxmox_firewall_exporter_token_privsep: true` creates a privilege-separated
+  token (`--privsep 1`) and grants the token its own `PVEAuditor` at `/`, which
+  is all it can then read. A separated token without that entry reads nothing.
+- `proxmox_firewall_exporter_token_expire_days: <n>` gives a new token an
+  expiry `n` days after its creation (`--expire`, in epoch seconds). `0` means
+  no expiry, and anything but a whole number of days fails the run.
+
+The role creates the token only while it is absent, so the two shaping inputs
+apply to the next token it creates and never change an existing token's flags.
+While both `_create` and `_privsep` are true, the role also adds the token's own
+`PVEAuditor` entry when it is missing, however the token was made. To change
+an existing token, rotate it by hand with the flags you want (the message the
+role prints at creation spells them out) and store the new secret.
+
+A release of this role without `proxmox_firewall_exporter_token_create`
+creates the token whenever it is absent, so once the token is deleted the
+rollback is this input, never a pin to an earlier release.
 
 ## Variables
 
@@ -60,8 +86,10 @@ into the secret store the exporters read.
 | `proxmox_firewall_smb_client_cidrs` | admin LAN | Sources allowed SMB (`sg-smb-server`) |
 | `proxmox_firewall_security_groups` | `[]` | Per-application groups (see below). Names are checked against pve-firewall's group grammar and must not repeat a group the role renders itself |
 | `proxmox_firewall_storage_role_name` | `nas` | The `proxmox_role` value whose nodes inherit `sg-nfs-server` and `sg-smb-server` in host.fw |
+| `proxmox_firewall_storage_smb_server` | `true` | Whether those storage nodes also reference `sg-smb-server` (`:445`); false drops that one `GROUP` line and keeps `sg-nfs-server` |
 | `proxmox_firewall_host_extra_groups` | `[]` | Extra `GROUP <name>` references appended to this node's host.fw, after the built-ins |
 | `proxmox_firewall_dns_admin_ports` | `:443` + `:3000`, admin sets only | Resolver admin surfaces in `sg-dns` (`{port, sources[], comment?}`, asserted) |
+| `proxmox_firewall_dns_dot_listener` | `true` | The inbound `:853` rules in `sg-dns` (DoT on tcp, DoQ on udp, from the two admin sets), for every guest carrying `sg-dns`; false drops them. Cluster scope (`group_vars/all`, see "Variable scope"). No outbound rule changes |
 | `proxmox_firewall_dns_client_sources` | `[admin_ts, admin_lan]` | IPSets allowed to resolve (`:53` tcp+udp in `sg-dns`) — point it at a wider client set when `admin_lan` holds only the management subnet |
 | `proxmox_firewall_k3s_ingress_int_sources` | `[admin_ts, admin_lan]` | IPSets allowed at the internal Traefik ingress (`:80`/`:443` in `sg-k3s-ingress-int`) — same split |
 | `proxmox_firewall_metrics_scrape_ports` | `[]` | Application scrape targets appended to `sg-metrics` (same `{port, sources[], comment?}` schema, asserted) |
@@ -84,6 +112,9 @@ into the secret store the exporters read.
 | `proxmox_firewall_node_dir` | `/etc/pve/nodes` | pmxcfs per-node dir |
 | `proxmox_firewall_staging_dir` | `/var/lib/pve-firewall-ansible` | Off-pmxcfs render staging |
 | `proxmox_firewall_skip_pveum` | `false` | Skip pveum / `pve-firewall` service tasks (containerised test runs) |
+| `proxmox_firewall_exporter_token_create` | `true` | Create the `monitoring@pve!exporter` token while it is absent (see "Monitoring user and API token") |
+| `proxmox_firewall_exporter_token_privsep` | `false` | Create that token privilege-separated, with its own `PVEAuditor` at `/` |
+| `proxmox_firewall_exporter_token_expire_days` | `0` | Expiry of a newly created token, in whole days from creation; `0` = none |
 
 Per-host inventory keys the templates read: `firewall_ipsets`,
 `firewall_alias`, `firewall_alias_comment`, `guest_security_groups`,
@@ -116,20 +147,38 @@ and the second `cluster.fw` render out of every later play.
 Guest plays include this role too, and `cluster.fw` is rendered from the play's
 first host, not from the Proxmox delegate. Every cluster-scope input must
 therefore be defined in `group_vars/all`, a scope every including play sees.
-It never goes in the Proxmox group's vars. The cluster-scope inputs are
+It never goes in another group's vars or a host's own, the Proxmox group's and
+the resolvers' included. The cluster-scope inputs are
 `proxmox_firewall_security_groups`,
 `_extra_aliases`, `_admin_lan_cidrs`, `_admin_ts_cidrs`, `_smb_client_cidrs`,
-`_dns_admin_ports`, `_dns_client_sources`, `_k3s_ingress_int_sources`,
-`_metrics_scrape_ports`, `_host_egress_extra_ports`, `_smtp_relay_sources`,
-`_smtp_relay_extra_egress_ports`, `_wan_wireguard_vips`, `_k3s_public_vips`,
-`_insecure_migration_ports` and `_cluster_rules`. The `sg-host-egress` group
-itself lives in cluster.fw; only the flag that references it is per host. The
-role asserts this against the delegate's own scope and fails loudly, naming the
-variable.
+`_dns_admin_ports`, `_dns_dot_listener`, `_dns_client_sources`,
+`_k3s_ingress_int_sources`, `_metrics_scrape_ports`, `_host_egress_extra_ports`,
+`_smtp_relay_sources`, `_smtp_relay_extra_egress_ports`, `_wan_wireguard_vips`,
+`_k3s_public_vips`, `_insecure_migration_ports` and `_cluster_rules`. The
+`sg-host-egress` group itself lives in cluster.fw; only the flag that
+references it is per host. Before anything is published, the role fails
+loudly, naming the variable, when the inventory sets one for only some of its
+hosts, when a host's value differs from the delegate's (a host or group value
+over `group_vars/all`, a fact set on only some hosts), or when the play's value
+differs from the delegate's. A host that repeats the shared value passes.
+Each host's value is evaluated in that host's own scope, so an expression in
+`group_vars/all` must give one value on every inventory host, hosts no
+including play targets among them; where it cannot be evaluated, every play
+fails as well.
 
-Only host-scope inputs belong in the Proxmox group's vars:
+The exporter-token inputs (`_exporter_token_create`, `_exporter_token_privsep`
+and `_exporter_token_expire_days`) work the other way round. The pveum
+reconcile runs once per run, in whichever play reaches it first, and reads them
+from the delegate's scope (its inventory vars, and extra vars), so they may sit
+in `group_vars/all` or in the Proxmox group's vars, and a guest play follows
+the nodes' value whether the firewall is on or off. A value a play or a role
+call passes applies only where the delegate's scope sets none, and a value only
+guest hosts see does not reach a Proxmox play.
+
+Only host-scope firewall inputs belong in the Proxmox group's vars:
 `proxmox_firewall_egress_filtering`, `_host_rules`, `_log_level_in`,
-`_storage_role_name`, `_host_extra_groups` and `proxmox_role`.
+`_storage_role_name`, `_storage_smb_server`, `_host_extra_groups` and
+`proxmox_role`.
 
 ## Configuration
 
@@ -170,7 +219,10 @@ is site data in `proxmox_firewall_security_groups`.
 `sg-nfs-server` and `sg-smb-server` are referenced by the nodes whose
 `proxmox_role` equals `proxmox_firewall_storage_role_name`, so a storage node
 tagged something other than the default `nas` sets that variable instead of
-forking the template.
+forking the template. A storage node that serves no SMB sets
+`proxmox_firewall_storage_smb_server: false`, which drops its `sg-smb-server`
+reference; emptying `proxmox_firewall_smb_client_cidrs` alone only empties the
+`smb_clients` IPSet and leaves the rule referenced.
 
 A group nothing references is inert, so `sg-smtp-relay` costs a site with no
 mail relay nothing. Its `OUT` rules only bite on a guest running
@@ -198,6 +250,13 @@ a credentialed surface, and a relay's log sink is site data:
   `proxmox_firewall_dns_admin_ports`, which defaults to the two admin sets on
   :443 and :3000. Admitting a scraper to the plaintext :3000 API means adding
   its set to that entry's `sources` — that API answers HTTP Basic in the clear.
+  A site whose resolvers serve neither DoT nor DoQ sets
+  `proxmox_firewall_dns_dot_listener: false` in `group_vars/all`. That drops the
+  four inbound :853 rules of `sg-dns` for every resolver at once, and nothing
+  else. `sg-dns` is one group in the one cluster.fw, so the switch never goes in
+  a resolver's host or group vars: set there, it would hold only in plays whose
+  first host is a resolver, and the role fails every play instead (see
+  "Variable scope").
 - The two **service** surfaces — resolution (`:53` in `sg-dns`) and the internal
   ingress (`:80`/`:443` in `sg-k3s-ingress-int`) — take their client scope from
   `proxmox_firewall_dns_client_sources` and
@@ -406,8 +465,12 @@ It renders cluster.fw, host.fw and the guest files into a stub directory and
 asserts the rule lines section by section, the schema guards failing closed
 (reserved, duplicate and ungrammatical group names included), the
 egress-filtering branch, the nftables option, the storage-role seam and its
-extra group references, the cross-play run-once guard and that every `+dc/`
-reference resolves to a declared IPSet.
+extra group references, the DoT and SMB switches, the cross-play run-once guard
+and that every `+dc/` reference resolves to a declared IPSet. Two plays drive
+the pveum reconcile against a `pveum` stub that records its calls, once per
+exporter-token case: the defaults, creation off, a separated token with a
+lifetime, a malformed lifetime, and a guest play that finds creation off in the
+delegate's scope only.
 
 ## Dependencies
 

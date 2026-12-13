@@ -32,7 +32,9 @@ OUT DROP -log info
 {% if (proxmox_role | default('')) == proxmox_firewall_storage_role_name %}
 # File-server rules
 GROUP sg-nfs-server
+{% if proxmox_firewall_storage_smb_server | default(true) | bool %}
 GROUP sg-smb-server
+{% endif %}
 {% endif %}
 {% for group in proxmox_firewall_host_extra_groups | default([]) %}
 GROUP {{ group }}

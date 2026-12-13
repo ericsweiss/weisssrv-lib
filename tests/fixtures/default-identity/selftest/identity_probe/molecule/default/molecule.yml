@@ -2,9 +2,34 @@
 platforms:
   - name: identity-probe-host
     image: debian:trixie
+    groups:
+      - identity_probe_nodes
 provisioner:
   inventory:
     group_vars:
       all:
         identity_probe_name: from-the-inventory
         identity_probe_verbose: false
+      # A group only the stand-ins below are in.
+      identity_probe_peers:
+        identity_probe_peer_port: 9090
+    host_vars:
+      probe-peer-b:
+        identity_probe_peer_port: 7777
+    # Stand-ins that only feed groups and hostvars. Molecule writes them, keys
+    # sorted, as a second inventory file after the platform's; its group_vars
+    # and host_vars files override the inline vars of both.
+    hosts:
+      all:
+        vars:
+          identity_probe_name: from-the-hosts-source
+      identity_probe_nodes:
+        vars:
+          identity_probe_name: from-a-hosts-group
+        hosts:
+          probe-node-a: {}
+      identity_probe_peers:
+        hosts:
+          probe-peer-b: {}
+          probe-peer-a:
+            identity_probe_peer_port: 8081

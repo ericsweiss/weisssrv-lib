@@ -12,6 +12,7 @@
       - proxmox_firewall_wan_wireguard_vips
       - proxmox_firewall_k3s_public_vips
       - proxmox_firewall_dns_admin_ports
+      - proxmox_firewall_dns_dot_listener
       - proxmox_firewall_dns_client_sources
       - proxmox_firewall_k3s_ingress_int_sources
       - proxmox_firewall_metrics_scrape_ports
@@ -22,17 +23,36 @@
       - proxmox_firewall_cluster_rules
       - proxmox_firewall_insecure_migration_ports
     _proxmox_firewall_delegate_vars: "{{ hostvars[_proxmox_firewall_delegate] }}"
+    # The inventory hosts whose own scope sets the input: every one, or none.
+    _proxmox_firewall_scope_hosts: >-
+      {{ groups['all'] | map('extract', hostvars) | select('contains', item)
+         | map(attribute='inventory_hostname') | list }}
+    # Of those, the hosts whose value is not the delegate's: there must be none.
+    _proxmox_firewall_scope_conflicts: >-
+      {{ _proxmox_firewall_scope_hosts | map('extract', hostvars)
+         | rejectattr(item, 'equalto', _proxmox_firewall_delegate_vars[item] | default(None))
+         | map(attribute='inventory_hostname') | list }}
   ansible.builtin.assert:
     that:
       - >-
         item not in _proxmox_firewall_delegate_vars or
         _proxmox_firewall_delegate_vars[item] == (vars[item] | default(None))
+      - _proxmox_firewall_scope_hosts | length in [0, groups['all'] | length]
+      - _proxmox_firewall_scope_conflicts | length == 0
     fail_msg: >-
-      {{ item }} differs between this play ({{ vars[item] | default('<undefined>') }})
+      {% if _proxmox_firewall_scope_hosts | length not in [0, groups['all'] | length] %}{{ item }}
+      is set for {{ _proxmox_firewall_scope_hosts | join(', ') }} only, so a play
+      whose first host is elsewhere would write the datacenter file from another
+      value.{% elif _proxmox_firewall_scope_conflicts | length > 0 %}{{ item }}
+      has another value on {{ _proxmox_firewall_scope_conflicts | join(', ') }}
+      than on {{ _proxmox_firewall_delegate }}, so the datacenter file would
+      depend on the host a play starts on.{% else %}{{ item }}
+      differs between this play ({{ vars[item] | default('<undefined>') }})
       and {{ _proxmox_firewall_delegate }}
       ({{ _proxmox_firewall_delegate_vars[item] | default('<undefined>') }}).
       cluster.fw renders from this play's scope, so the datacenter file would be
-      written from the value above. Move it to a scope every including play sees
+      written from the value above.{% endif %}
+      Move it to a scope every including play sees
       (group_vars/all) — see the role README, "Variable scope".
     quiet: true
   loop: "{{ _proxmox_firewall_cluster_scope_vars }}"

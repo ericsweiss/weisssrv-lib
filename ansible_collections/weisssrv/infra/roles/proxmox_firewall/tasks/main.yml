@@ -174,6 +174,19 @@
 - name: Reconcile the monitoring@pve user and exporter token
   run_once: true
   delegate_to: "{{ _proxmox_firewall_delegate }}"
+  # Guest plays reach this run-once block too, so the token inputs come from
+  # the delegate's scope (group_vars/all or the Proxmox group), and the play's
+  # own value only where that scope sets none. See README, "Variable scope".
+  vars:
+    _proxmox_firewall_token_create: >-
+      {{ hostvars[_proxmox_firewall_delegate].proxmox_firewall_exporter_token_create
+         | default(proxmox_firewall_exporter_token_create) }}
+    _proxmox_firewall_token_privsep: >-
+      {{ hostvars[_proxmox_firewall_delegate].proxmox_firewall_exporter_token_privsep
+         | default(proxmox_firewall_exporter_token_privsep) }}
+    _proxmox_firewall_token_expire_days: >-
+      {{ hostvars[_proxmox_firewall_delegate].proxmox_firewall_exporter_token_expire_days
+         | default(proxmox_firewall_exporter_token_expire_days) }}
   when:
     - groups.get(proxmox_firewall_host_group, []) | length > 0
     - not (proxmox_firewall_skip_pveum | default(false))
@@ -224,18 +237,59 @@
       changed_when: false
       check_mode: false
 
-    - name: Create exporter API token for monitoring@pve
-      ansible.builtin.command: >
-        pveum user token add monitoring@pve exporter --privsep 0
-      changed_when: true
-      no_log: true
-      register: proxmox_firewall_token_created
+    # `| int` reads a typo as 0 or truncates it, so the lifetime is checked
+    # wherever a token is about to be created from it.
+    - name: Assert the exporter token lifetime is a whole number of days
+      ansible.builtin.assert:
+        that:
+          - (_proxmox_firewall_token_expire_days | string) is match('^[0-9]+\\Z')
+        fail_msg: >-
+          proxmox_firewall_exporter_token_expire_days must be a whole number of
+          days, 0 for a token that never expires; got
+          '{{ _proxmox_firewall_token_expire_days }}'.
+        quiet: true
       when:
+        - _proxmox_firewall_token_create | bool
         - proxmox_firewall_tokens.stdout is defined
         - >-
           (proxmox_firewall_tokens.stdout | from_json | default([]) |
           map(attribute='tokenid') | list) |
           intersect(['exporter', 'monitoring@pve!exporter']) | length == 0
+
+    # The expiry is absolute in pveum (epoch seconds), counted from creation.
+    - name: Create exporter API token for monitoring@pve
+      ansible.builtin.command: >
+        pveum user token add monitoring@pve exporter
+        --privsep {{ _proxmox_firewall_token_privsep | bool | ternary(1, 0) }}
+        {% if (_proxmox_firewall_token_expire_days | int) > 0 %}--expire
+        {{ (now().timestamp() | int) + (_proxmox_firewall_token_expire_days | int) * 86400 }}{% endif %}
+      changed_when: true
+      no_log: true
+      register: proxmox_firewall_token_created
+      when:
+        - _proxmox_firewall_token_create | bool
+        - proxmox_firewall_tokens.stdout is defined
+        - >-
+          (proxmox_firewall_tokens.stdout | from_json | default([]) |
+          map(attribute='tokenid') | list) |
+          intersect(['exporter', 'monitoring@pve!exporter']) | length == 0
+
+    # A separated token holds only what its own ACL grants; the user's own
+    # PVEAuditor entry above stays the upper bound.
+    - name: Assign PVEAuditor role to the exporter API token
+      ansible.builtin.command: >
+        pveum aclmod / --tokens monitoring@pve!exporter --roles PVEAuditor
+      changed_when: true
+      when:
+        - _proxmox_firewall_token_create | bool
+        - _proxmox_firewall_token_privsep | bool
+        - proxmox_firewall_acls.stdout is defined
+        - >-
+          proxmox_firewall_acls.stdout | from_json | default([]) |
+          selectattr('ugid', 'equalto', 'monitoring@pve!exporter') |
+          selectattr('path', 'equalto', '/') |
+          selectattr('roleid', 'equalto', 'PVEAuditor') |
+          list | length == 0
 
     - name: Notify if new API token was created
       ansible.builtin.debug:
@@ -245,8 +299,10 @@
           cannot re-display it. Recover it as root from /etc/pve/priv/token.cfg
           on any Proxmox node, or rotate it (`pveum user token remove
           monitoring@pve exporter && pveum user token add monitoring@pve exporter
-          --privsep 0`) and capture the printed value, then store it in the
-          secret store the exporters read.
+          --privsep {{ _proxmox_firewall_token_privsep | bool | ternary(1, 0) }}{{
+          ' --expire <epoch seconds, %d days ahead>' % (_proxmox_firewall_token_expire_days | int)
+          if (_proxmox_firewall_token_expire_days | int) > 0 else '' }}`) and capture
+          the printed value, then store it in the secret store the exporters read.
       when:
         - proxmox_firewall_token_created is defined
         - proxmox_firewall_token_created is changed

@@ -1123,3 +1123,117 @@
         success_msg: >-
           delegate selection skips an unreachable host, fails when nothing
           answered, and honours an explicit pin
+
+    # The second converge play published both switches' off arms through the
+    # role. DoT off drops sg-dns's inbound :853 rules and nothing else; the
+    # nodes' and the relay's :853 OUT rules stay.
+    - name: Read the cluster.fw published with the DoT listener off
+      ansible.builtin.slurp:
+        src: /tmp/pve-firewall-switches-off/firewall/cluster.fw
+      register: cluster_fw_dot_off
+
+    - name: Assert the DoT switch drops the listener rules and only those
+      vars:
+        dot_off_sections: >-
+          {{ dict((cluster_fw_dot_off.content | b64decode)
+             | regex_findall('^\[([^\]]+)\]\n([\s\S]*?)(?=^\[|\Z)', multiline=True)) }}
+        dot_off_dns: "{{ dot_off_sections.get('group sg-dns', '') }}"
+      ansible.builtin.assert:
+        that:
+          - >-
+            dot_off_dns | regex_findall('^IN ACCEPT .*$', multiline=True) ==
+            ['IN ACCEPT -source +dc/admin_ts -p tcp -dport 443 -log nolog # resolver HTTPS admin UI',
+             'IN ACCEPT -source +dc/admin_lan -p tcp -dport 443 -log nolog # resolver HTTPS admin UI',
+             'IN ACCEPT -source +dc/admin_ts -p tcp -dport 3000 -log nolog # resolver plaintext admin API',
+             'IN ACCEPT -source +dc/admin_lan -p tcp -dport 3000 -log nolog # resolver plaintext admin API',
+             'IN ACCEPT -source +dc/k3s_nodes -p tcp -dport 3000 -log nolog # resolver plaintext admin API',
+             'IN ACCEPT -source +dc/admin_ts -p tcp -dport 53 -log nolog',
+             'IN ACCEPT -source +dc/admin_ts -p udp -dport 53 -log nolog',
+             'IN ACCEPT -source +dc/admin_lan -p tcp -dport 53 -log nolog',
+             'IN ACCEPT -source +dc/admin_lan -p udp -dport 53 -log nolog']
+          - "'DoT' not in dot_off_dns"
+          - "'OUT ACCEPT -p tcp -dport 853 -log nolog' in dot_off_sections.get('group sg-host-egress', '')"
+          - "'OUT ACCEPT -p udp -dport 853 -log nolog' in dot_off_sections.get('group sg-smtp-relay', '')"
+        fail_msg: >-
+          proxmox_firewall_dns_dot_listener false must remove exactly the four
+          :853 rules and their heading from sg-dns, keep every other sg-dns
+          rule in order, and leave the :853 egress allowlists alone.
+
+    # The SMB switch drops the storage node's sg-smb-server reference only; the
+    # NFS group and the base groups stay where they were.
+    - name: Read the host.fw published with the SMB group reference off
+      ansible.builtin.slurp:
+        src: /tmp/pve-firewall-switches-off/nodes/proxmox-firewall-test/host.fw
+      register: host_fw_smb_off
+
+    - name: Assert the SMB switch drops only the sg-smb-server reference
+      vars:
+        smb_off_rules: >-
+          {{ ((host_fw_smb_off.content | b64decode).split('[RULES]') | last).splitlines()
+             | map('trim') | select() | reject('match', '^#') | list }}
+      ansible.builtin.assert:
+        that:
+          - >-
+            smb_off_rules ==
+            ['GROUP sg-pve-cluster', 'GROUP sg-host-admin', 'GROUP sg-metrics',
+             'GROUP sg-nfs-server']
+        fail_msg: >-
+          proxmox_firewall_storage_smb_server false must remove the storage
+          node's GROUP sg-smb-server line and keep every other reference.
+
+    # The eighth and ninth converge plays ran the role's pveum reconcile against
+    # a stub that recorded each call, once per exporter-token case.
+    - name: Read the pveum calls of each exporter-token case
+      ansible.builtin.slurp:
+        src: "/tmp/molecule-results/fw-token-{{ item }}.log"
+      loop: [default, "off", privsep, malformed, guest]
+      register: fw_token_calls
+
+    - name: Read the token lifetime check result
+      ansible.builtin.slurp:
+        src: /tmp/molecule-results/fw-token-check.json
+      register: fw_token_check
+
+    - name: Assert each exporter-token input drives the pveum calls it names
+      vars:
+        token_calls: >-
+          {{ fw_token_calls.results | map(attribute='content') | map('b64decode')
+             | map('trim') | list }}
+        user_and_acl:
+          - user list --output-format json
+          - user add monitoring@pve --comment Prometheus observability exporter
+          - acl list --output-format json
+          - aclmod / --users monitoring@pve --roles PVEAuditor
+          - user token list monitoring@pve --output-format json
+        privsep_calls: "{{ token_calls[2].splitlines() }}"
+        privsep_expire: >-
+          {{ (privsep_calls[5] | default('') | regex_replace('^.* --expire ([0-9]+)$', '\1')) | int }}
+        privsep_ahead: "{{ (privsep_expire | int) - (ansible_facts.date_time.epoch | int) }}"
+      ansible.builtin.assert:
+        that:
+          # The defaults create the token exactly as the role always has.
+          - >-
+            token_calls[0].splitlines() == user_and_acl
+            + ['user token add monitoring@pve exporter --privsep 0']
+          # Creation off keeps the user and its ACL and creates no token.
+          - token_calls[1].splitlines() == user_and_acl
+          # A separated token gets its lifetime and an ACL of its own.
+          - privsep_calls | length == 7
+          - privsep_calls[:5] == user_and_acl
+          - privsep_calls[5] is match('^user token add monitoring@pve exporter --privsep 1 --expire [0-9]+\\Z')
+          - (privsep_ahead | int) <= 180 * 86400
+          - (privsep_ahead | int) > 179 * 86400
+          - privsep_calls[6] == 'aclmod / --tokens monitoring@pve!exporter --roles PVEAuditor'
+          # A malformed lifetime stops the reconcile before any token exists.
+          - token_calls[3].splitlines() == user_and_acl
+          - (fw_token_check.content | b64decode | from_json).check_fired
+          # A guest play follows the delegate's scope, not its own default.
+          - token_calls[4].splitlines() == user_and_acl
+        fail_msg: >-
+          The exporter-token inputs did not drive pveum as declared. Calls per
+          case (default, off, privsep, malformed, guest): {{ token_calls }}.
+        success_msg: >-
+          the default creates the privsep-0 token as before, creation off
+          creates none, a separated token gets its lifetime and its own ACL,
+          a malformed lifetime stops before pveum creates anything, and a
+          guest play takes creation off from the delegate's scope

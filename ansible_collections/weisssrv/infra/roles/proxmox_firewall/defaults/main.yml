@@ -31,6 +31,13 @@ proxmox_firewall_staging_dir: /var/lib/pve-firewall-ansible
 # a container without the real Proxmox CLI.
 proxmox_firewall_skip_pveum: false
 
+# The monitoring@pve!exporter token, created only while absent: privsep and the
+# lifetime in days (0 = none) set its flags then; with creation on, privsep also
+# grants the token its own PVEAuditor if missing. Read from the delegate's scope.
+proxmox_firewall_exporter_token_create: true
+proxmox_firewall_exporter_token_privsep: false
+proxmox_firewall_exporter_token_expire_days: 0
+
 # Inventory group holding the Proxmox nodes.
 proxmox_firewall_host_group: proxmox
 
@@ -66,6 +73,9 @@ proxmox_firewall_dns_admin_ports:
   - port: 3000
     sources: [admin_ts, admin_lan]
     comment: resolver plaintext admin API
+# sg-dns's inbound :853 rules (DoT on tcp, DoQ on udp) from the admin sets.
+# False drops them for every guest carrying sg-dns. Cluster scope: group_vars/all.
+proxmox_firewall_dns_dot_listener: true
 # IPSet names scoping the two SERVICE surfaces: :53 (sg-dns) and :80/:443
 # (sg-k3s-ingress-int). Non-empty lists of IPSet names, one `+dc/<name>` rule
 # each — a segmented site points them at its own client sets, see README.
@@ -103,6 +113,9 @@ proxmox_firewall_security_groups: []
 # node's host.fw after the built-ins. Host scope, both.
 proxmox_firewall_storage_role_name: nas
 proxmox_firewall_host_extra_groups: []
+# Whether that storage node references sg-smb-server (:445) too. False drops
+# the reference on a node that serves no SMB. Host scope.
+proxmox_firewall_storage_smb_server: true
 
 # CRITICAL: pve-firewall is first-match-wins and position differs between the
 # two files. cluster.fw's `[RULES]` is last; host.fw renders these FIRST, ahead
